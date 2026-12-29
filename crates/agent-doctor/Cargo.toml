@@ -1,0 +1,13 @@
+[package]
+name = "agent-doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fast health check across multi-agent CLIs, Tailscale, Graphiti MCP, chezmoi, GitHub identity, and worktree locks"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "2.12", features = ["json"] }

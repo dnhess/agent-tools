@@ -2,11 +2,14 @@
 members = [
     "crates/smart-worktree",
     "crates/acp-router",
+    "crates/agent-mem",
+    "crates/agent-doctor",
+    "crates/agent-overnight",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.82"
