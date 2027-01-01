@@ -1010,3 +1010,189 @@ fn cleanup_all_keeps_unmerged_branches() {
     assert!(!path.exists());
     assert_eq!(git_out(&repo.dir, &["rev-parse", "agent/one"]), work);
 }
+
+/// Commits in `dir` and returns the new commit.
+fn commit(dir: &Path) -> String {
+    let args = "-c user.name=T -c user.email=t@example.com -c commit.gpgsign=false \
+                commit -q --allow-empty -m work";
+    git_out(dir, &args.split_whitespace().collect::<Vec<_>>());
+    git_out(dir, &["rev-parse", "HEAD"])
+}
+
+fn add_detached_worktree(repo: &TestRepo, path: &Path) {
+    repo.git(&["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+}
+
+fn git_records(repo: &TestRepo) -> String {
+    git_out(&repo.dir, &["worktree", "list", "--porcelain"])
+}
+
+#[test]
+fn staged_work_survives_while_its_folder_is_missing() {
+    for args in [&["cleanup"][..], &["cleanup", "--all"], &["prune"]] {
+        let repo = TestRepo::new();
+        let (path, away) = (repo.worktree("away"), repo.dir.join(".git").join("moved"));
+        add_worktree(&repo, "agent/away", &path);
+        fs::write(path.join("staged.txt"), "work").unwrap();
+        git_out(&path, &["add", "staged.txt"]);
+        fs::rename(&path, &away).unwrap();
+
+        let result = repo.json(args);
+
+        fs::rename(&away, &path).unwrap();
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim_end(),
+            "A  staged.txt",
+            "{args:?}: {}",
+            stderr(&status)
+        );
+        let expected = match args[0] {
+            "prune" => "kept: it has staged changes",
+            _ => "skipped: folder is missing",
+        };
+        let action = action(&result, &path);
+        assert!(action.starts_with(expected), "{args:?}: {action}");
+    }
+}
+
+#[test]
+fn prune_clears_records_that_hold_no_work() {
+    let repo = TestRepo::new();
+    let names = ["branch", "detached", "tagged", "pushed"];
+    add_worktree(&repo, "agent/branch", &repo.worktree("branch"));
+    commit(&repo.worktree("branch"));
+    for name in &names[1..] {
+        add_detached_worktree(&repo, &repo.worktree(name));
+    }
+    let tagged = commit(&repo.worktree("tagged"));
+    repo.git(&["update-ref", "refs/tags/v1", &tagged]);
+    let pushed = commit(&repo.worktree("pushed"));
+    repo.git(&["update-ref", "refs/remotes/origin/x", &pushed]);
+    add_worktree(&repo, "agent/present", &repo.worktree("present"));
+    for name in names {
+        fs::remove_dir_all(repo.worktree(name)).unwrap();
+    }
+
+    let result = repo.json(&["prune"]);
+    for name in names {
+        let action = action(&result, &repo.worktree(name));
+        assert!(action.starts_with("removed: "), "{name}: {action}");
+    }
+    assert_eq!(result["items"].as_array().unwrap().len(), names.len());
+    assert!(repo.worktree("present").exists());
+    let records = git_records(&repo);
+    assert_eq!(records.matches("worktree ").count(), 2, "{records}");
+    git_out(&repo.dir, &["rev-parse", "--verify", "agent/branch"]);
+}
+
+#[test]
+fn prune_keeps_records_that_may_still_matter() {
+    let repo = TestRepo::new();
+    for task in ["active", "frozen", "broken"] {
+        repo.json(&["acquire", "--task", task, "--force-worktree"]);
+    }
+    for task in ["frozen", "broken"] {
+        repo.json(&["release", "--task", task]);
+    }
+    let frozen = repo.worktree("frozen");
+    repo.git(&["worktree", "lock", frozen.to_str().unwrap()]);
+    let records = repo.dir.join(".git").join("worktrees");
+    fs::write(records.join("broken").join("index"), "not an index").unwrap();
+    add_detached_worktree(&repo, &repo.worktree("loose"));
+    let loose = commit(&repo.worktree("loose"));
+
+    let loose_reason = format!("its commit {loose} is on no branch");
+    let mut cases = vec![
+        ("active", "locked by active task 'active'"),
+        ("frozen", "locked in git"),
+        ("broken", "could not check it"),
+        ("loose", &loose_reason),
+    ];
+    let unfinished = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ];
+    for marker in unfinished {
+        add_worktree(&repo, &format!("agent/{marker}"), &repo.worktree(marker));
+        fs::write(records.join(marker).join(marker), "").unwrap();
+        cases.push((marker, "unfinished"));
+    }
+    for (name, _) in &cases {
+        fs::remove_dir_all(repo.worktree(name)).unwrap();
+    }
+    let before = git_records(&repo);
+    let result = repo.json(&["prune"]);
+
+    assert_eq!(git_records(&repo), before);
+    for (name, reason) in cases {
+        let action = action(&result, &repo.worktree(name));
+        assert!(action.starts_with("kept: "), "{name}: {action}");
+        assert!(action.contains(reason), "{name}: {action}");
+        let force = if name == "frozen" { "-f -f " } else { "" };
+        let command = format!("git worktree remove {force}\"");
+        assert!(action.contains(&command), "{name}: {action}");
+    }
+
+    let text = repo.run(&["prune"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains(&loose_reason), "{text}");
+    repo.git(&[
+        "worktree",
+        "remove",
+        repo.worktree("loose").to_str().unwrap(),
+    ]);
+    assert!(!git_records(&repo).contains("loose"));
+}
+
+#[test]
+fn cleanup_all_keeps_detached_commits_that_nothing_else_has() {
+    let repo = TestRepo::new();
+    let (loose, on_main) = (repo.worktree("loose"), repo.worktree("on-main"));
+    add_detached_worktree(&repo, &loose);
+    add_detached_worktree(&repo, &on_main);
+    let work = commit(&loose);
+
+    for (args, removal) in [
+        (&["cleanup", "--all", "--dry-run"][..], "would-remove: "),
+        (&["cleanup", "--all"], "removed: "),
+    ] {
+        let result = repo.json(args);
+        let kept = action(&result, &loose);
+        assert!(kept.starts_with("skipped: "), "{kept}");
+        assert!(
+            kept.contains(&format!("git branch <name> {work}")),
+            "{kept}"
+        );
+        assert!(action(&result, &on_main).starts_with(removal));
+    }
+    assert!(loose.exists());
+    assert!(!on_main.exists());
+
+    repo.git(&["branch", "saved", &work]);
+    let result = repo.json(&["cleanup", "--all"]);
+    assert!(action(&result, &loose).starts_with("removed: "));
+    assert!(!loose.exists());
+}
+
+#[test]
+fn prune_says_what_it_did() {
+    let repo = TestRepo::new();
+    let prune = || {
+        let out = repo.run(&["prune"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(prune(), "No worktree folders are missing.\n");
+    repo.acquire("old");
+    repo.age_lock("old", 25);
+    assert!(prune().starts_with("Reaped stale locks: old\n"));
+}
