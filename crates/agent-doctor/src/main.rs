@@ -394,6 +394,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn parses_github_owners() {
@@ -405,5 +406,103 @@ mod tests {
             parse_github_owner("https://github.com/dnhess/dotfiles").as_deref(),
             Some("dnhess")
         );
+    }
+
+    #[test]
+    fn remotes_outside_github_have_no_github_owner() {
+        assert_eq!(parse_github_owner("git@gitlab.com:dnhess/x.git"), None);
+    }
+
+    /// A workspace directory of repositories, removed again when dropped.
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-doctor-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Workspace(dir)
+        }
+
+        fn repo(&self, name: &str, locks: usize, worktrees: usize) -> PathBuf {
+            let root = self.0.join(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            for i in 0..locks {
+                add_lock_file(&root, &format!("lock-{i}.json"));
+            }
+            for i in 0..worktrees {
+                fs::create_dir_all(root.join(".worktrees").join(format!("task-{i}"))).unwrap();
+            }
+            root
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The only place these tests say where smart-worktree keeps its locks.
+    fn add_lock_file(root: &Path, file_name: &str) {
+        let dir = root.join(".git").join("agent-locks");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file_name), "{}").unwrap();
+    }
+
+    fn worktree_warnings(root: &Path) -> Vec<CheckItem> {
+        let mut checks = Vec::new();
+        inspect_repo_locks(root, &mut checks);
+        checks
+    }
+
+    #[test]
+    fn repo_without_locks_or_worktrees_is_not_mentioned() {
+        let ws = Workspace::new();
+        assert!(worktree_warnings(&ws.repo("idle", 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn leftover_locks_and_worktrees_are_counted_in_a_warning() {
+        let ws = Workspace::new();
+        for (name, locks, worktrees) in [("locks", 2, 0), ("trees", 0, 1), ("both", 1, 3)] {
+            let checks = worktree_warnings(&ws.repo(name, locks, worktrees));
+            assert_eq!(checks.len(), 1, "{name}");
+            assert_eq!(checks[0].name, format!("worktrees:{name}"));
+            assert_eq!(checks[0].status, "WARN");
+            let counts = format!("{locks} agent lock(s), {worktrees} .worktrees/ dir(s)");
+            assert!(checks[0].detail.starts_with(&counts), "{checks:?}");
+        }
+    }
+
+    #[test]
+    fn stray_files_are_not_counted_as_locks_or_worktrees() {
+        let ws = Workspace::new();
+        let root = ws.repo("stray", 0, 0);
+        add_lock_file(&root, "lock.tmp");
+        fs::create_dir(root.join(".worktrees")).unwrap();
+        fs::write(root.join(".worktrees").join("notes.txt"), "").unwrap();
+        assert!(worktree_warnings(&root).is_empty());
+    }
+
+    #[test]
+    fn workspace_scan_inspects_each_git_repo_and_nothing_else() {
+        let ws = Workspace::new();
+        ws.repo("busy", 1, 0);
+        ws.repo("idle", 0, 0);
+        fs::create_dir_all(ws.0.join("not-a-repo").join(".worktrees").join("x")).unwrap();
+        fs::write(ws.0.join("file.txt"), "").unwrap();
+
+        let mut checks = Vec::new();
+        scan_workspace(&ws.0, &mut checks);
+
+        let names: Vec<_> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["worktrees:busy", "workspace:scan"]);
+        assert_eq!(checks[1].status, "OK");
+        assert!(checks[1].detail.starts_with("scanned 2 git repo(s)"));
     }
 }
