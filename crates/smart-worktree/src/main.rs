@@ -502,6 +502,40 @@ fn find_task_worktree<'a>(
         .or_else(|| linked().find(|wt| wt.branch.as_deref() == Some(branch) && wt.path.exists()))
 }
 
+/// Refuses a folder in which git would work on another checkout than the folder itself, as it
+/// does when a worktree has lost its `.git` file. `wt` is git's entry for the folder, if it has one.
+fn check_folder(root: &Path, path: &Path, wt: Option<&WorktreeEntry>) -> Result<(), String> {
+    // The main checkout has no record of its own; it uses the common folder.
+    let record = wt.and_then(|wt| worktree_record(root, wt).ok());
+    let git_dir = match &record {
+        Some(record) => record.clone(),
+        None => git_common_dir(root)?,
+    };
+    let works = git_root(path).is_ok_and(|top| canonical(top) == canonical(path))
+        && run_git(path, &["rev-parse", "--absolute-git-dir"])
+            .is_ok_and(|dir| canonical(dir) == canonical(git_dir));
+    if works {
+        return Ok(());
+    }
+    // `git worktree repair <path>` would trust a wrong .git file and could take over the
+    // record of another repository's worktree. Without a path, git only uses its own records.
+    let repair = format!("git -C \"{}\" worktree repair", root.display());
+    let advice = if record.is_none() {
+        "git has no record of it either: restore its .git, or move it elsewhere, acquire again \
+         and copy back what you need"
+            .to_string()
+    } else if path.join(".git").is_dir() {
+        format!("move its .git folder out of it, then run: {repair}")
+    } else {
+        format!("to repair it, run: {repair}")
+    };
+    Err(format!(
+        "{} exists but is not a worktree of this repository: git no longer recognises it. \
+         Its files were left alone; {advice}",
+        path.display()
+    ))
+}
+
 /// Creates the task's worktree at `path`, or reuses the one it has. Returns its branch.
 fn prepare_worktree(
     root: &Path,
@@ -522,6 +556,7 @@ fn prepare_worktree(
             None => {}
         }
         if path.exists() {
+            check_folder(root, path, existing)?;
             return Ok(wt.branch.clone());
         }
         // Git still has a record of the missing folder. -f replaces that one record;
@@ -659,8 +694,7 @@ fn handle_acquire(
         let path = canonical(&lock.path);
         let usable = lock.mode == "worktree" || !force_worktree;
         let wt = worktrees.iter().find(|wt| canonical(&wt.path) == path);
-        let known = wt.is_some() || path == canonical(&main_root);
-        (usable && known && path.exists()).then_some((lock, wt))
+        (usable && path.exists()).then_some((lock, wt))
     });
 
     let porcelain = run_git(root, &["status", "--porcelain"])?;
@@ -703,6 +737,9 @@ fn handle_acquire(
             target_path.display(),
             holder.display_name()
         ));
+    }
+    if let Some((_, wt)) = held {
+        check_folder(root, &target_path, wt)?;
     }
     let branch = match held {
         _ if !use_worktree => None,

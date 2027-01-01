@@ -1196,3 +1196,129 @@ fn prune_says_what_it_did() {
     repo.age_lock("old", 25);
     assert!(prune().starts_with("Reaped stale locks: old\n"));
 }
+
+/// Ways a worktree's `.git` file can stop pointing at the worktree's own record.
+const BREAKAGES: [&str; 5] = [
+    "missing",
+    "other repo",
+    "other repo's worktree",
+    "sibling",
+    "a repo of its own",
+];
+
+fn break_worktree(repo: &TestRepo, other: &TestRepo, path: &Path, how: &str) {
+    let link = path.join(".git");
+    let points_to = |folder: PathBuf| format!("gitdir: {}\n", folder.display());
+    fs::remove_file(&link).unwrap();
+    match how {
+        "missing" => {}
+        "other repo" => fs::write(link, points_to(other.dir.join(".git"))).unwrap(),
+        "other repo's worktree" => {
+            add_worktree(other, "theirs", &other.worktree("theirs"));
+            fs::copy(other.worktree("theirs").join(".git"), link).unwrap();
+        }
+        "sibling" => {
+            add_worktree(repo, "sibling", &repo.worktree("sibling"));
+            fs::copy(repo.worktree("sibling").join(".git"), link).unwrap();
+        }
+        _ => {
+            git_out(path, &["init", "-q"]);
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_stopped_being_the_tasks_worktree_is_refused() {
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+    for held in [false, true] {
+        for how in BREAKAGES {
+            let (repo, other) = (TestRepo::new(), TestRepo::new());
+            let first = repo.json(&args);
+            let path = repo.worktree("two");
+            fs::write(path.join("staged.txt"), "work").unwrap();
+            git_out(&path, &["add", "staged.txt"]);
+            if !held {
+                repo.json(&["release", "--task", "two"]);
+            }
+            break_worktree(&repo, &other, &path, how);
+            let (locks, theirs) = (listing(&repo.lock_dir()), git_records(&other));
+
+            let error = repo.error(&args);
+
+            let case = format!("held: {held}, {how}: {error}");
+            assert!(error.contains(first["path"].as_str().unwrap()), "{case}");
+            assert!(error.contains("no longer recognises it"), "{case}");
+            let root = git_out(&repo.dir, &["rev-parse", "--show-toplevel"]);
+            let repair = format!("git -C \"{root}\" worktree repair");
+            assert!(error.contains(&repair), "{case}");
+            let own_repo = how == "a repo of its own";
+            assert_eq!(error.contains("move its .git folder"), own_repo, "{case}");
+            assert_eq!(listing(&repo.lock_dir()), locks, "{case}");
+
+            // The advice works and keeps the staged work.
+            if own_repo {
+                fs::rename(path.join(".git"), repo.dir.join(".git").join("aside")).unwrap();
+            }
+            repo.git(&["worktree", "repair"]);
+            assert_eq!(folder(&repo.json(&args)), folder(&first), "{case}");
+            let status = git_out(&path, &["status", "--porcelain"]);
+            assert_eq!(status, "A  staged.txt", "{case}");
+            assert_eq!(git_records(&other), theirs, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_broken_folder_held_in_place_is_refused() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("linked");
+    add_worktree(&repo, "side", &path);
+    let args = ["acquire", "--task", "one"];
+    let first = repo.json_in(&path, &args);
+    assert_eq!(first["mode"], "in-place");
+    fs::remove_file(path.join(".git")).unwrap();
+
+    let error = repo.error(&args);
+    assert!(error.contains("no longer recognises it"), "{error}");
+    repo.git(&["worktree", "repair"]);
+    assert_eq!(folder(&repo.json(&args)), folder(&first));
+}
+
+#[test]
+fn a_held_folder_that_git_has_no_record_of_is_refused() {
+    let repo = TestRepo::new();
+    repo.json(&["acquire", "--task", "two", "--force-worktree"]);
+    let path = repo.worktree("two");
+    fs::write(path.join("notes.txt"), "work").unwrap();
+    fs::remove_dir_all(repo.dir.join(".git").join("worktrees")).unwrap();
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+
+    for args in [&args[..3], &args] {
+        let error = repo.error(args);
+        assert!(error.contains("no longer recognises it"), "{error}");
+        assert!(error.contains("move it elsewhere"), "{error}");
+        assert!(!error.contains("worktree repair"), "{error}");
+    }
+    let aside = repo.dir.join(".git").join("aside");
+    fs::rename(&path, &aside).unwrap();
+    let again = repo.json(&args);
+    assert_eq!(folder(&again), path.canonicalize().unwrap());
+    assert!(aside.join("notes.txt").exists());
+}
+
+#[test]
+fn a_task_keeps_a_checkout_that_git_cannot_list() {
+    let repo = TestRepo::new();
+    let data = repo.dir.with_extension("data");
+    repo.git(&["init", "-q", "--separate-git-dir", data.to_str().unwrap()]);
+    assert_eq!(repo.acquire("one")["mode"], "in-place");
+    let linked = repo.worktree("linked");
+    add_worktree(&repo, "side", &linked);
+
+    let out = repo.run_in(&linked, &["acquire", "--task", "one", "--json"]);
+    fs::remove_dir_all(&data).unwrap();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let again: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(folder(&again), repo.dir.canonicalize().unwrap());
+}
