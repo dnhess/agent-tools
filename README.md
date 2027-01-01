@@ -17,10 +17,17 @@ smart-worktree cleanup --dry-run
 smart-worktree prune
 ```
 
-`acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
+`acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default, 0 for never). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
+
+- **Acquiring again** with the same task name returns the same folder and renews the lock.
+- **`acquire` fails instead of sharing a folder** if the task is already running under another `--pid`, if another active task has the same short name ("Fix Auth" and "fix/auth" are both `fix-auth`), or if `.worktrees/<slug>` is not this task's worktree. Stop there; don't carry on in the main folder.
+- **`release --pid <PID>`** frees the lock only if that process owns it.
+- **`cleanup`** never removes a worktree that is locked, contains another worktree, or is the one you are in. `--all` doesn't change that.
+
+Upgrade all the binaries together. `acp-router` and `agent-overnight` now stop with an error if `smart-worktree` is missing or too old to understand them.
 
 ### 2. `acp-router`
-Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch and automatic Graphiti MCP injection into `session/new`.
+Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch (the agent and its sessions run in the chosen folder) and automatic Graphiti MCP injection into `session/new`.
 
 ```sh
 acp-router --agent opencode --mcp-url http://127.0.0.1:8000/mcp/ --auto-worktree --task refactor-api

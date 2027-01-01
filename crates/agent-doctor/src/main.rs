@@ -310,8 +310,37 @@ fn check_github_and_repo(repo_dir: &Path, checks: &mut Vec<CheckItem>) {
     }
 }
 
+fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The folder all worktrees of a repository share, where smart-worktree keeps its locks.
+fn git_common_dir(root: &Path) -> PathBuf {
+    git_output(root, &["rev-parse", "--git-common-dir"])
+        .map_or_else(|| root.join(".git"), |dir| root.join(dir))
+}
+
+/// The main checkout, which holds `.worktrees`. Git lists it first.
+fn main_worktree(root: &Path) -> PathBuf {
+    let listed = git_output(root, &["worktree", "list", "--porcelain"]);
+    let first = listed
+        .as_deref()
+        .and_then(|list| list.lines().next()?.strip_prefix("worktree "));
+    let Some(first) = first.map(Path::new) else {
+        return root.to_path_buf();
+    };
+    // For a submodule git lists its folder under .git/modules, so ask for the checkout.
+    git_output(first, &["rev-parse", "--show-toplevel"]).map_or(first.into(), PathBuf::from)
+}
+
 fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
-    let lock_dir = root.join(".git").join("agent-locks");
+    let lock_dir = git_common_dir(root).join("agent-locks");
     let mut lock_count = 0usize;
     if let Ok(entries) = fs::read_dir(&lock_dir) {
         lock_count = entries
@@ -319,7 +348,7 @@ fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
             .count();
     }
-    let wt_dir = root.join(".worktrees");
+    let wt_dir = main_worktree(root).join(".worktrees");
     let mut wt_count = 0usize;
     if let Ok(entries) = fs::read_dir(&wt_dir) {
         wt_count = entries.flatten().filter(|e| e.path().is_dir()).count();

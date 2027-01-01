@@ -123,16 +123,22 @@ fn shell_quote(s: &str) -> String {
 fn acquire_args(slug: &str, owner_pid: u32, force: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "acquire".into(),
-        "--task".into(),
-        slug.into(),
-        "--pid".into(),
-        owner_pid.to_string(),
+        format!("--task={slug}"),
+        format!("--pid={owner_pid}"),
         "--json".into(),
     ];
     if force {
         args.push("--force-worktree".into());
     }
     args
+}
+
+fn release_args(slug: &str, owner_pid: u32) -> [String; 3] {
+    [
+        "release".into(),
+        format!("--task={slug}"),
+        format!("--pid={owner_pid}"),
+    ]
 }
 
 fn acquire_worktree(
@@ -322,8 +328,9 @@ fn main() -> ExitCode {
         match acquire_worktree(&base_repo, &slug, cli.force_worktree) {
             Ok((p, b)) => (p, b, true),
             Err(e) => {
-                eprintln!("[agent-overnight] smart-worktree warning ({e}); running in-place");
-                (base_repo.clone(), None, false)
+                eprintln!("[agent-overnight] could not get a folder to work in: {e}");
+                eprintln!("[agent-overnight] use --in-place to run without a lock");
+                return ExitCode::FAILURE;
             }
         }
     };
@@ -341,7 +348,7 @@ fn main() -> ExitCode {
 
     if acquired_lock {
         let _ = Command::new("smart-worktree")
-            .args(["release", "--task", &slug])
+            .args(release_args(&slug, std::process::id()))
             .current_dir(&base_repo)
             .output();
     }
@@ -436,7 +443,7 @@ mod tests {
     fn acquires_lock_for_the_given_owner() {
         assert_eq!(
             acquire_args("fix", 42, false),
-            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+            ["acquire", "--task=fix", "--pid=42", "--json"]
         );
         assert_eq!(
             acquire_args("fix", 42, true).last().map(String::as_str),
