@@ -16,7 +16,7 @@ fn warning(repo: &TestRepo, args: &[&str], dir: &Path) -> String {
     let git_dir: PathBuf = std::env::split_paths(&path)
         .find(|d| d.join(&git).is_file())
         .unwrap();
-    let home = repo.dir.join(".git").join("home");
+    let home = repo.dir.with_extension("home");
     std::fs::create_dir_all(&home).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-doctor"))
         .args(["--json"])
@@ -31,6 +31,7 @@ fn warning(repo: &TestRepo, args: &[&str], dir: &Path) -> String {
         .env_remove("GITHUB_TOKEN")
         .output()
         .unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
     let report: Value =
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", stderr(&out)));
     let details: Vec<&str> = report["checks"]
@@ -67,6 +68,21 @@ fn a_scan_counts_locks_of_linked_worktrees() {
     let detail = warning(&repo, &["--scan-dir"], &repo.dir.join(".worktrees"));
     assert!(
         detail.starts_with("2 agent lock(s), 1 .worktrees/ dir(s)"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_separate_git_folder_is_followed() {
+    let repo = TestRepo::new();
+    let data = repo.dir.with_extension("data");
+    repo.git(&["init", "-q", "--separate-git-dir", data.to_str().unwrap()]);
+    repo.acquire("one");
+    std::fs::create_dir_all(repo.worktree("left")).unwrap();
+    let detail = warning(&repo, &["--repo"], &repo.dir);
+    std::fs::remove_dir_all(&data).unwrap();
+    assert!(
+        detail.starts_with("1 agent lock(s), 1 .worktrees/ dir(s)"),
         "{detail}"
     );
 }

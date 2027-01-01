@@ -326,16 +326,20 @@ fn git_common_dir(root: &Path) -> PathBuf {
         .map_or_else(|| root.join(".git"), |dir| root.join(dir))
 }
 
-/// The main checkout, which holds `.worktrees`. Git lists it first.
+/// The main checkout, which holds `.worktrees`.
 fn main_worktree(root: &Path) -> PathBuf {
+    let git_dir = git_output(root, &["rev-parse", "--git-dir"]).map(|dir| root.join(dir));
+    let is_main =
+        git_dir.and_then(|dir| dir.canonicalize().ok()) == git_common_dir(root).canonicalize().ok();
     let listed = git_output(root, &["worktree", "list", "--porcelain"]);
     let first = listed
         .as_deref()
         .and_then(|list| list.lines().next()?.strip_prefix("worktree "));
-    let Some(first) = first.map(Path::new) else {
+    let Some(first) = first.map(Path::new).filter(|_| !is_main) else {
         return root.to_path_buf();
     };
-    // For a submodule git lists its folder under .git/modules, so ask for the checkout.
+    // Git lists the main checkout first, but a submodule by its folder under .git/modules,
+    // so ask for the checkout.
     git_output(first, &["rev-parse", "--show-toplevel"]).map_or(first.into(), PathBuf::from)
 }
 
