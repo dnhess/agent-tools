@@ -1,6 +1,6 @@
 # agent-tools
 
-Lightweight, cross-platform Rust glue for a multi-agent AI coding workflow (**OpenCode**, **Herdr**, **Claude Code**, **Codex CLI**, and **Gemini CLI**).
+Lightweight, cross-platform Rust glue for a multi-agent AI coding workflow (**OpenCode**, **Herdr**, **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Grok CLI**).
 
 Designed to pair with a [`chezmoi`](https://www.chezmoi.io/) dotfiles repo: tagging a release (`v*`) triggers GitHub Actions to publish static binaries for Linux (`musl`), macOS (`arm64`), and Windows (`amd64`).
 
@@ -37,7 +37,7 @@ agent-mem handoff --summary "Finished API refactor; next step is running integra
 ```
 
 ### 4. `agent-doctor`
-2-second health check across installed CLIs (including `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
+2-second health check across installed CLIs (including `grok` and `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift and upstream staleness, `~/.config/agent-rules/` + repo `docs/agents/project-goals.md`, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
 
 ```sh
 agent-doctor
@@ -45,10 +45,11 @@ agent-doctor --scan-dir C:\dev --json
 ```
 
 ### 5. `agent-overnight`
-Unattended run wrapper that acquires an opt-in `smart-worktree`, executes `claude`, `opencode`, `codex`, or `gemini` headlessly (locally or detached inside `tmux` on a remote host like `dnhess@agent-vm`), writes a structured Markdown morning report, and optionally records a milestone in Graphiti:
+Unattended run wrapper that acquires an opt-in `smart-worktree`, executes `claude`, `opencode`, `codex`, `gemini`, or `grok` headlessly (with configurable `--sandbox` profiles and repeatable `--extra-arg` passthrough, locally or detached inside `tmux` on a remote host like `dnhess@agent-vm`), writes a structured Markdown morning report, and optionally records a milestone in Graphiti:
 
 ```sh
 agent-overnight --task refactor-auth --prompt-file prompt.md --agent claude --record-memory
+agent-overnight --task fix-lint --prompt-file prompt.md --agent grok --sandbox strict --extra-arg --model --extra-arg grok-4
 agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir ~/my-repo
 ```
 

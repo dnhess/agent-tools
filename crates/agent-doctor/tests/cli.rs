@@ -14,11 +14,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const REQUIRED: [&str; 4] = ["chezmoi", "opencode", "smart-worktree", "acp-router"];
-const OPTIONAL: [&str; 9] = [
+const OPTIONAL: [&str; 10] = [
     "herdr",
     "claude",
     "codex",
     "gemini",
+    "grok",
     "rtk",
     "agent-mem",
     "agent-overnight",
@@ -73,6 +74,12 @@ impl Sandbox {
         fs::write(dir.join("chezmoi.toml"), text).unwrap();
     }
 
+    fn agent_rule(&self, file_name: &str) {
+        let dir = self.0.join("home/.config/agent-rules");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(file_name), "# rule\n").unwrap();
+    }
+
     /// A command that sees only this sandbox.
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
@@ -87,14 +94,22 @@ impl Sandbox {
         cmd
     }
 
-    /// Makes the real git available and creates a repository in the working directory.
-    fn git_repo(&self, origin: Option<&str>, email: Option<&str>) -> PathBuf {
+    fn install_git(&self) {
+        let dst = self.0.join("bin/git");
+        if dst.exists() {
+            return;
+        }
         let path = std::env::var_os("PATH").unwrap();
         let git = std::env::split_paths(&path)
             .map(|dir| dir.join("git"))
             .find(|git| git.is_file())
             .expect("these tests need git");
-        symlink(git, self.0.join("bin/git")).unwrap();
+        symlink(git, dst).unwrap();
+    }
+
+    /// Makes the real git available and creates a repository in the working directory.
+    fn git_repo(&self, origin: Option<&str>, email: Option<&str>) -> PathBuf {
+        self.install_git();
 
         let root = self.0.join("cwd");
         self.git(&["init", "--quiet"]);
@@ -108,7 +123,15 @@ impl Sandbox {
     }
 
     fn git(&self, args: &[&str]) {
-        let out = finish(self.command(self.0.join("bin/git")).args(args));
+        self.git_in(&self.0.join("cwd"), args);
+    }
+
+    fn git_in(&self, dir: &Path, args: &[&str]) {
+        let out = finish(
+            self.command(self.0.join("bin/git"))
+                .current_dir(dir)
+                .args(args),
+        );
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
@@ -251,9 +274,11 @@ fn tool_version_is_the_first_line_from_stdout_or_else_stderr() {
     let sandbox = Sandbox::healthy();
     sandbox.on("codex --version", "echo codex 2.0; echo more; echo log >&2");
     sandbox.on("rtk --version", "echo rtk 3.0 >&2");
+    sandbox.on("grok --version", "echo grok 1.2");
     let report = sandbox.report(&[]);
     assert_eq!(report.check("tool:codex"), ("OK", "codex 2.0"));
     assert_eq!(report.check("tool:rtk"), ("OK", "rtk 3.0"));
+    assert_eq!(report.check("tool:grok"), ("OK", "grok 1.2"));
 }
 
 #[test]
@@ -472,4 +497,210 @@ fn workspace_is_scanned_only_when_asked() {
     assert!(detail.starts_with("scanned 1 git repo(s)"), "{detail}");
 
     assert_eq!(sandbox.report(&[]).find("workspace:scan"), None);
+}
+
+#[test]
+fn chezmoi_detects_when_source_repo_is_behind_origin_or_upstream() {
+    let sandbox = Sandbox::healthy();
+    sandbox.install_git();
+
+    let origin = sandbox.0.join("chezmoi-origin.git");
+    let src = sandbox.0.join("chezmoi-source");
+    let other = sandbox.0.join("chezmoi-other");
+    fs::create_dir(&origin).unwrap();
+
+    sandbox.git_in(&origin, &["init", "--bare", "-b", "main", "--quiet"]);
+    sandbox.git_in(
+        &sandbox.0,
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            src.to_str().unwrap(),
+        ],
+    );
+    fs::write(src.join("dot_zshrc"), "v1\n").unwrap();
+    sandbox.git_in(&src, &["add", "dot_zshrc"]);
+    sandbox.git_in(
+        &src,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "init",
+        ],
+    );
+    sandbox.git_in(&src, &["push", "--quiet", "-u", "origin", "HEAD"]);
+
+    sandbox.on("chezmoi status", "exit 0");
+    sandbox.on(
+        "chezmoi source-path",
+        &format!("printf '%s\\n' '{}'", src.display()),
+    );
+
+    // Clean and up to date with origin
+    assert_eq!(
+        sandbox.report(&[]).check("chezmoi"),
+        ("OK", "clean (0 drifted files)")
+    );
+
+    // Advance bare origin from a second clone without fetching in `src`
+    sandbox.git_in(
+        &sandbox.0,
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    for (file, msg) in [("dot_a", "second"), ("dot_b", "third")] {
+        fs::write(other.join(file), format!("{msg}\n")).unwrap();
+        sandbox.git_in(&other, &["add", file]);
+        sandbox.git_in(
+            &other,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "-m",
+                msg,
+            ],
+        );
+    }
+    sandbox.git_in(&other, &["push", "--quiet", "origin", "HEAD"]);
+
+    // Local tracking ref is still stale (HEAD..@{u} == 0), so ls-remote catches it
+    assert_eq!(
+        sandbox.report(&[]).check("chezmoi"),
+        (
+            "WARN",
+            "source repo differs from origin — run `chezmoi update`"
+        )
+    );
+
+    // After fetch, HEAD..@{u} is 2 commits behind
+    sandbox.git_in(&src, &["fetch", "--quiet"]);
+    assert_eq!(
+        sandbox.report(&[]).check("chezmoi"),
+        ("WARN", "2 commit(s) behind upstream — run `chezmoi update`")
+    );
+
+    // Empty source-path is ignored even when cwd itself is behind upstream
+    let cwd = sandbox.0.join("cwd");
+    fs::remove_dir(&cwd).unwrap();
+    sandbox.git_in(
+        &sandbox.0,
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            cwd.to_str().unwrap(),
+        ],
+    );
+    sandbox.git_in(&cwd, &["reset", "--hard", "--quiet", "HEAD~1"]);
+    sandbox.on("chezmoi source-path", "exit 0");
+    assert_eq!(
+        sandbox.report(&[]).check("chezmoi"),
+        ("OK", "clean (0 drifted files)")
+    );
+}
+
+#[test]
+fn agent_rules_warns_when_global_files_are_missing() {
+    let sandbox = Sandbox::healthy();
+    let report = sandbox.report(&[]);
+    assert_eq!(
+        report.check("agent-rules"),
+        (
+            "WARN",
+            "missing design-principles.md, empirical-research.md in ~/.config/agent-rules/ — run interview-me"
+        )
+    );
+    assert_eq!(report.json["ok"], true);
+
+    sandbox.agent_rule("design-principles.md");
+    assert_eq!(
+        sandbox.report(&[]).check("agent-rules"),
+        (
+            "WARN",
+            "missing empirical-research.md in ~/.config/agent-rules/ — run interview-me"
+        )
+    );
+
+    let sandbox2 = Sandbox::healthy();
+    sandbox2.agent_rule("empirical-research.md");
+    assert_eq!(
+        sandbox2.report(&[]).check("agent-rules"),
+        (
+            "WARN",
+            "missing design-principles.md in ~/.config/agent-rules/ — run interview-me"
+        )
+    );
+
+    // Unavailable home_dir() also warns cleanly
+    let mut cmd = sandbox.command(env!("CARGO_BIN_EXE_agent-doctor"));
+    let out = finish(
+        cmd.args(["--json"])
+            .env_remove("HOME")
+            .env_remove("USERPROFILE"),
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report_no_home = Report {
+        json,
+        exit_code: out.status.code(),
+    };
+    assert_eq!(
+        report_no_home.check("agent-rules"),
+        (
+            "WARN",
+            "missing design-principles.md, empirical-research.md in ~/.config/agent-rules/ — run interview-me"
+        )
+    );
+}
+
+#[test]
+fn agent_rules_checks_repo_project_goals_when_global_rules_exist() {
+    let sandbox = Sandbox::healthy();
+    sandbox.agent_rule("design-principles.md");
+    sandbox.agent_rule("empirical-research.md");
+
+    // Outside any git repo
+    assert_eq!(
+        sandbox.report(&[]).check("agent-rules"),
+        ("OK", "global rules present")
+    );
+
+    // Inside a git repo without docs/agents/project-goals.md
+    let root = sandbox.git_repo(None, None);
+    assert_eq!(
+        sandbox.report(&[]).check("agent-rules"),
+        (
+            "OK",
+            "global rules present; repo docs/agents/project-goals.md missing"
+        )
+    );
+
+    // Inside a git repo with docs/agents/project-goals.md (checked via --repo from subdir)
+    let goals = root.join("docs/agents/project-goals.md");
+    fs::create_dir_all(goals.parent().unwrap()).unwrap();
+    fs::write(&goals, "# Goals\n").unwrap();
+    let sub = root.join("src");
+    fs::create_dir(&sub).unwrap();
+    assert_eq!(
+        sandbox
+            .report(&["--repo", sub.to_str().unwrap()])
+            .check("agent-rules"),
+        (
+            "OK",
+            "global rules present; repo docs/agents/project-goals.md present"
+        )
+    );
 }

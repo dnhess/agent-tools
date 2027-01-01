@@ -31,8 +31,12 @@ tests() {
 # The old side is run through rustfmt first, so lines that were only reformatted
 # don't count as changed. This works in a scratch index; yours is not touched.
 changed_lines() {
-  local base file blob
+  local base file blob common_dir
   base=$(git merge-base "$BASE_REF" HEAD)
+  common_dir=$(git rev-parse --git-common-dir)
+  mkdir -p "$tmp/objects"
+  export GIT_OBJECT_DIRECTORY="$tmp/objects"
+  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$common_dir/objects"
   export GIT_INDEX_FILE="$tmp/index"
   git read-tree "$base"
   git diff --name-only --diff-filter=M "$base" -- '*.rs' > "$tmp/files"
@@ -59,7 +63,14 @@ run_mutants() {
     0) ;;
     2) echo "Some planted bugs went unnoticed (MISSED above). Add a test that fails for each." >&2 ;;
     # A planted bug that makes the tests hang was still noticed.
-    3) echo "Some planted bugs made the tests time out; counting those as caught."; status=0 ;;
+    3)
+      if [ -s mutants.out/timeout.txt ]; then
+        echo "Timed-out mutants:"
+        cat mutants.out/timeout.txt
+      fi
+      echo "Some planted bugs made the tests time out; counting those as caught."
+      status=0
+      ;;
     *) echo "cargo-mutants could not finish (exit $status)." >&2 ;;
   esac
   return "$status"
