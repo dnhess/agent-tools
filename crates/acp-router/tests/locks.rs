@@ -7,7 +7,7 @@ mod support;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use support::{smart_worktree, stderr, TestRepo};
 
@@ -127,25 +127,98 @@ fn the_lock_is_released_if_the_agent_cannot_start() {
 }
 
 #[test]
-fn sessions_are_pointed_at_the_chosen_folder() {
+fn session_folders_inside_the_checkout_move_to_the_chosen_folder() {
     let session = Session::new();
     session.repo.acquire("other");
-    let message = |method: &str| json!({"method": method, "params": {"cwd": "/client"}});
-    let input = ["session/new", "session/load", "session/prompt"].map(message);
+    let root = &session.repo.dir;
+    let (sub, gone) = (root.join("src").join("app"), root.join("new").join("dir"));
+    fs::create_dir_all(&sub).unwrap();
+    let message = |method: &str, cwd: &Path| json!({"method": method, "params": {"cwd": cwd}});
+    let input = [
+        message("session/new", root),
+        message("session/load", &sub),
+        message("session/resume", &sub),
+        message("session/fork", &gone),
+        message("other/method", root),
+        json!({"method": "session/prompt", "params": {"text": "hi"}}),
+    ];
 
     let args = ["--auto-worktree", "--task", "fix"];
     let out = session.run_agent(&args, &input);
     assert!(out.status.success(), "{}", stderr(&out));
     let received = session.received();
     let chosen = session.repo.worktree("fix").canonicalize().unwrap();
-    for (sent, got) in input.iter().zip(&received).take(2) {
-        assert_eq!(got["method"], sent["method"]);
-        let cwd = PathBuf::from(got["params"]["cwd"].as_str().unwrap());
-        assert_eq!(cwd.canonicalize().unwrap(), chosen);
+    let cwd = |i: usize| PathBuf::from(received[i]["params"]["cwd"].as_str().unwrap());
+    assert_eq!(cwd(0).canonicalize().unwrap(), chosen);
+    assert!(!cwd(0).to_str().unwrap().ends_with('/'));
+    for (i, sub) in [(1, "src/app"), (2, "src/app"), (3, "new/dir")] {
+        assert!(
+            cwd(i).ends_with(Path::new(".worktrees/fix").join(sub)),
+            "{received:#?}"
+        );
+        assert_eq!(received[i]["method"], input[i]["method"]);
     }
-    assert_eq!(received[2], input[2]);
+    assert_eq!(received[4..], input[4..]);
+    assert!(!stderr(&out).contains("outside"), "{}", stderr(&out));
 
     let out = session.run_agent(&[], &input);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(session.received(), input);
+}
+
+#[test]
+fn session_folders_outside_the_checkout_are_left_alone_with_a_warning() {
+    let session = Session::new();
+    session.repo.acquire("other");
+    let inner = session.repo.dir.join("vendor");
+    session.repo.git(&["init", "-q", "vendor"]);
+    let other = session.repo.worktree("another");
+    session
+        .repo
+        .git(&["worktree", "add", "-q", other.to_str().unwrap()]);
+    for folder in [&session.side, &inner, &other] {
+        let input = [json!({"method": "session/new", "params": {"cwd": folder}})];
+        let args = ["--auto-worktree", "--task", "fix"];
+        let out = session.run_agent(&args, &input);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(session.received(), input);
+        let warning = format!("{} is outside", folder.display());
+        assert!(stderr(&out).contains(&warning), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn session_folders_already_in_the_chosen_folder_are_left_alone() {
+    let session = Session::new();
+    session.repo.acquire("other");
+    let args = ["--auto-worktree", "--task", "fix"];
+    session.run_agent(&args, &[]);
+    let inside = session.repo.worktree("fix").join("src");
+    fs::create_dir(&inside).unwrap();
+
+    let input = [json!({"method": "session/load", "params": {"cwd": inside}})];
+    let out = session.run_agent(&args, &input);
+    assert_eq!(session.received(), input);
+    assert!(!stderr(&out).contains("outside"), "{}", stderr(&out));
+}
+
+#[test]
+fn outside_a_repository_the_error_suggests_dropping_the_option() {
+    let session = Session::new();
+    let cwd = ["--auto-worktree", "--cwd", session.side.to_str().unwrap()];
+    let out = session.run_agent(&cwd, &[]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("without --auto-worktree"),
+        "{}",
+        stderr(&out)
+    );
+
+    session.repo.acquire_for("fix", std::process::id());
+    let out = session.run_agent(&["--auto-worktree", "--task", "fix"], &[]);
+    assert!(
+        !stderr(&out).contains("without --auto-worktree"),
+        "{}",
+        stderr(&out)
+    );
 }

@@ -178,6 +178,20 @@ fn git_diff_stat(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Writes the morning report, or says why it could not.
+fn write_report(path: &Path, report: &str) -> bool {
+    match fs::write(path, report) {
+        Ok(()) => {
+            println!("[agent-overnight] Wrote report to {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!("Error writing report '{}': {e}", path.display());
+            false
+        }
+    }
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -330,6 +344,12 @@ fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("[agent-overnight] could not get a folder to work in: {e}");
                 eprintln!("[agent-overnight] use --in-place to run without a lock");
+                let report = format!(
+                    "# Overnight Report: {slug}\n\n\
+                     The agent did not run, because it could not get a folder to work in.\n\n\
+                     ## Reason\n\n```text\n{e}\n```\n"
+                );
+                write_report(&report_path, &report);
                 return ExitCode::FAILURE;
             }
         }
@@ -389,14 +409,9 @@ fn main() -> ExitCode {
         stderr.trim()
     );
 
-    if let Err(e) = fs::write(&report_path, &report) {
-        eprintln!("Error writing report '{}': {e}", report_path.display());
+    if !write_report(&report_path, &report) {
         return ExitCode::FAILURE;
     }
-    println!(
-        "[agent-overnight] Wrote report to {}",
-        report_path.display()
-    );
 
     if cli.record_memory {
         let summary = format!(

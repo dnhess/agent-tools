@@ -63,19 +63,74 @@ fn default_agent_command(target: &AgentTarget) -> (&'static str, Vec<&'static st
     }
 }
 
-/// Point ACP `session/new` and `session/load` requests at the folder chosen for the agent.
-fn rewrite_cwd(line: String, folder: Option<&Path>) -> String {
-    let (Some(folder), Ok(mut msg)) = (folder, serde_json::from_str::<Value>(&line)) else {
-        return line;
-    };
-    if !matches!(msg["method"].as_str(), Some("session/new" | "session/load")) {
-        return line;
+/// The checkout a folder belongs to. Parts of the path that don't exist yet are ignored.
+async fn checkout_of(folder: &Path) -> Option<PathBuf> {
+    let existing = folder.ancestors().find(|dir| dir.is_dir())?;
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(existing)
+        .output()
+        .await
+        .ok()
+        .filter(|out| out.status.success())?;
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Path::new(&root).canonicalize().ok()
+}
+
+/// Where sessions are moved when the agent runs in a worktree of its own.
+struct SessionFolders {
+    source: PathBuf,
+    chosen: PathBuf,
+}
+
+impl SessionFolders {
+    /// The folder a session should use instead of `cwd`, or `None` to leave it alone.
+    async fn relocate(&self, cwd: &Path) -> Option<PathBuf> {
+        // A relative folder already starts from the agent's own.
+        if cwd.is_relative() {
+            return None;
+        }
+        let checkout = checkout_of(cwd).await;
+        if checkout.is_some() && checkout == self.chosen.canonicalize().ok() {
+            return None;
+        }
+        let relative = cwd.ancestors().find_map(|dir| {
+            let inside = dir.canonicalize().ok()?.join(cwd.strip_prefix(dir).ok()?);
+            Some(inside.strip_prefix(&self.source).ok()?.to_path_buf())
+        });
+        match relative {
+            Some(relative) if checkout.as_ref() == Some(&self.source) => {
+                // Collecting avoids the trailing slash that joining an empty path adds.
+                Some(self.chosen.join(relative).components().collect())
+            }
+            _ => {
+                eprintln!(
+                    "[acp-router] session folder {} is outside {}; the session will use it as it is",
+                    cwd.display(),
+                    self.source.display()
+                );
+                None
+            }
+        }
     }
-    let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut) else {
-        return line;
-    };
-    params.insert("cwd".into(), json!(folder));
-    msg.to_string()
+
+    /// Moves the `cwd` of an ACP `session/*` request.
+    async fn rewrite(&self, line: String) -> String {
+        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+            return line;
+        };
+        let is_session = msg["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("session/"));
+        let Some(cwd) = msg["params"]["cwd"].as_str().filter(|_| is_session) else {
+            return line;
+        };
+        let Some(folder) = self.relocate(Path::new(cwd)).await else {
+            return line;
+        };
+        msg["params"]["cwd"] = json!(folder);
+        msg.to_string()
+    }
 }
 
 /// Inject a remote MCP server entry into an ACP `session/new` JSON-RPC request if not already present.
@@ -194,6 +249,9 @@ async fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("[acp-router] could not get a folder to work in: {e}");
+                if e.contains("not a git repository") {
+                    eprintln!("[acp-router] outside a git repository, run without --auto-worktree");
+                }
                 return ExitCode::FAILURE;
             }
         }
@@ -237,14 +295,22 @@ async fn main() -> ExitCode {
 
     let mcp_name = cli.mcp_name.clone();
     let mcp_url = cli.mcp_url.clone();
-    let session_cwd = cli.auto_worktree.then(|| effective_cwd.clone());
+    let session_folders = match cli.auto_worktree {
+        true => checkout_of(&base_cwd).await.map(|source| SessionFolders {
+            source,
+            chosen: effective_cwd,
+        }),
+        false => None,
+    };
 
     // Forward client stdin -> agent stdin (injecting MCP on session/new)
     let client_to_agent = tokio::spawn(async move {
         let mut reader = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = reader.next_line().await {
-            let rewritten = maybe_inject_mcp(&line, &mcp_name, mcp_url.as_deref());
-            let rewritten = rewrite_cwd(rewritten, session_cwd.as_deref());
+            let mut rewritten = maybe_inject_mcp(&line, &mcp_name, mcp_url.as_deref());
+            if let Some(folders) = &session_folders {
+                rewritten = folders.rewrite(rewritten).await;
+            }
             if child_stdin.write_all(rewritten.as_bytes()).await.is_err() {
                 break;
             }
@@ -308,18 +374,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn leaves_requests_without_a_session_folder_untouched() {
-        let folder = Some(Path::new("/chosen"));
+    #[tokio::test]
+    async fn leaves_requests_without_a_session_folder_untouched() {
+        let folders = SessionFolders {
+            source: "/source".into(),
+            chosen: "/chosen".into(),
+        };
         for line in [
-            r#"{ "method": "initialize", "params": {"cwd": "/client"} }"#,
+            r#"{ "method": "initialize", "params": {"cwd": "/source"} }"#,
             r#"{ "method": "session/new" }"#,
+            r#"{ "method": "session/new", "params": [] }"#,
+            r#"{ "method": "session/new", "params": {"cwd": 1} }"#,
+            r#"{ "method": "session/new", "params": {"cwd": "src"} }"#,
+            "[]",
             "not json",
         ] {
-            assert_eq!(rewrite_cwd(line.into(), folder), line);
+            assert_eq!(folders.rewrite(line.into()).await, line);
         }
-        let line = r#"{ "method": "session/new", "params": {"cwd": "/client"} }"#;
-        assert_eq!(rewrite_cwd(line.into(), None), line);
     }
 
     #[test]

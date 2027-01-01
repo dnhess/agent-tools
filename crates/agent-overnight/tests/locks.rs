@@ -89,6 +89,9 @@ fn a_failed_acquire_stops_the_run() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("already running"), "{}", stderr(&out));
     assert_eq!(night.agent_folder(), None);
+    let report = fs::read_to_string(night.side.join("report.md")).unwrap();
+    assert!(report.starts_with("# Overnight Report: night"), "{report}");
+    assert!(report.contains("already running"), "{report}");
     // The other run's lock must survive.
     assert!(night.repo.lock_file("night").exists());
 }
