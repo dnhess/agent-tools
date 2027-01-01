@@ -52,6 +52,19 @@ agent-overnight --task refactor-auth --prompt-file prompt.md --agent claude --re
 agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir ~/my-repo
 ```
 
+## Checks
+
+One command runs everything a pull request has to pass. CI runs the same script, so you don't need hosted runners to check your work:
+
+```sh
+cargo install --locked cargo-mutants --version 27.1.0   # once
+scripts/check.sh
+```
+
+It checks formatting, runs clippy with warnings as errors, runs the tests, then uses [cargo-mutants](https://mutants.rs/) to plant small bugs in the lines you changed since `origin/main`. If the tests still pass with a bug planted, the check fails and names the line that needs a test.
+
+Run one part with `scripts/check.sh lint`, `test` or `mutants`. `scripts/check.sh full` plants bugs in the whole workspace; it still fails today because older code has gaps. On Windows, use Git Bash.
+
 ## Building & Releasing
 
 ```sh
