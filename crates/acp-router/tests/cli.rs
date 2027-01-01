@@ -245,19 +245,22 @@ fn auto_worktree_runs_the_agent_there_and_releases_it_even_if_the_agent_fails() 
             [
                 call(
                     &format!(
-                        "smart-worktree [acquire] [--task] [fix-login] [--pid] [{owner}] [--json]"
+                        "smart-worktree [acquire] [--task=fix-login] [--pid={owner}] [--json]"
                     ),
                     &base
                 ),
                 call("opencode [acp]", &worktree),
-                call("smart-worktree [release] [--task] [fix-login]", &base),
+                call(
+                    &format!("smart-worktree [release] [--task=fix-login] [--pid={owner}]"),
+                    &base
+                ),
             ]
         );
     }
 }
 
 #[test]
-fn agent_runs_in_the_base_directory_when_no_worktree_is_available() {
+fn agent_is_not_started_when_no_worktree_is_available() {
     let cases = [
         // A path printed by a failed acquire must not be trusted.
         (
@@ -277,10 +280,10 @@ fn agent_runs_in_the_base_directory_when_no_worktree_is_available() {
 
         let (code, stderr) = sandbox.run(&["--auto-worktree"]);
 
-        assert_eq!(code, Some(0), "{reason}");
+        assert_eq!(code, Some(1), "{reason}");
         assert!(stderr.contains(reason), "{reason:?} not in {stderr:?}");
-        let agent = call("opencode [acp]", &sandbox.dir("base"));
-        assert!(sandbox.calls().contains(&agent), "{:?}", sandbox.calls());
+        let started = sandbox.calls().iter().any(|c| c.starts_with("opencode"));
+        assert!(!started, "{:?}", sandbox.calls());
     }
 }
 

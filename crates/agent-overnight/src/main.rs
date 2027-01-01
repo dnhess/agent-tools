@@ -123,16 +123,22 @@ fn shell_quote(s: &str) -> String {
 fn acquire_args(slug: &str, owner_pid: u32, force: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "acquire".into(),
-        "--task".into(),
-        slug.into(),
-        "--pid".into(),
-        owner_pid.to_string(),
+        format!("--task={slug}"),
+        format!("--pid={owner_pid}"),
         "--json".into(),
     ];
     if force {
         args.push("--force-worktree".into());
     }
     args
+}
+
+fn release_args(slug: &str, owner_pid: u32) -> [String; 3] {
+    [
+        "release".into(),
+        format!("--task={slug}"),
+        format!("--pid={owner_pid}"),
+    ]
 }
 
 fn acquire_worktree(
@@ -170,6 +176,20 @@ fn git_diff_stat(dir: &Path) -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
+}
+
+/// Writes the morning report, or says why it could not.
+fn write_report(path: &Path, report: &str) -> bool {
+    match fs::write(path, report) {
+        Ok(()) => {
+            println!("[agent-overnight] Wrote report to {}", path.display());
+            true
+        }
+        Err(e) => {
+            eprintln!("Error writing report '{}': {e}", path.display());
+            false
+        }
+    }
 }
 
 fn now_unix() -> u64 {
@@ -322,8 +342,15 @@ fn main() -> ExitCode {
         match acquire_worktree(&base_repo, &slug, cli.force_worktree) {
             Ok((p, b)) => (p, b, true),
             Err(e) => {
-                eprintln!("[agent-overnight] smart-worktree warning ({e}); running in-place");
-                (base_repo.clone(), None, false)
+                eprintln!("[agent-overnight] could not get a folder to work in: {e}");
+                eprintln!("[agent-overnight] use --in-place to run without a lock");
+                let report = format!(
+                    "# Overnight Report: {slug}\n\n\
+                     The agent did not run, because it could not get a folder to work in.\n\n\
+                     ## Reason\n\n```text\n{e}\n```\n"
+                );
+                write_report(&report_path, &report);
+                return ExitCode::FAILURE;
             }
         }
     };
@@ -341,7 +368,7 @@ fn main() -> ExitCode {
 
     if acquired_lock {
         let _ = Command::new("smart-worktree")
-            .args(["release", "--task", &slug])
+            .args(release_args(&slug, std::process::id()))
             .current_dir(&base_repo)
             .output();
     }
@@ -382,14 +409,9 @@ fn main() -> ExitCode {
         stderr.trim()
     );
 
-    if let Err(e) = fs::write(&report_path, &report) {
-        eprintln!("Error writing report '{}': {e}", report_path.display());
+    if !write_report(&report_path, &report) {
         return ExitCode::FAILURE;
     }
-    println!(
-        "[agent-overnight] Wrote report to {}",
-        report_path.display()
-    );
 
     if cli.record_memory {
         let summary = format!(
@@ -436,7 +458,7 @@ mod tests {
     fn acquires_lock_for_the_given_owner() {
         assert_eq!(
             acquire_args("fix", 42, false),
-            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+            ["acquire", "--task=fix", "--pid=42", "--json"]
         );
         assert_eq!(
             acquire_args("fix", 42, true).last().map(String::as_str),

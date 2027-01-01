@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -45,9 +45,9 @@ struct Cli {
     #[arg(long)]
     auto_worktree: bool,
 
-    /// Task slug used when --auto-worktree is enabled
-    #[arg(long, default_value = "acp-session")]
-    task: String,
+    /// Task name used when --auto-worktree is enabled [default: acp-session-<pid>]
+    #[arg(long)]
+    task: Option<String>,
 
     /// Working directory override
     #[arg(long)]
@@ -60,6 +60,76 @@ fn default_agent_command(target: &AgentTarget) -> (&'static str, Vec<&'static st
         AgentTarget::Codex => ("codex-acp", vec![]),
         AgentTarget::Gemini => ("gemini", vec!["--experimental-acp"]),
         AgentTarget::Opencode => ("opencode", vec!["acp"]),
+    }
+}
+
+/// The checkout a folder belongs to. Parts of the path that don't exist yet are ignored.
+async fn checkout_of(folder: &Path) -> Option<PathBuf> {
+    let existing = folder.ancestors().find(|dir| dir.is_dir())?;
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(existing)
+        .output()
+        .await
+        .ok()
+        .filter(|out| out.status.success())?;
+    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Path::new(&root).canonicalize().ok()
+}
+
+/// Where sessions are moved when the agent runs in a worktree of its own.
+struct SessionFolders {
+    source: PathBuf,
+    chosen: PathBuf,
+}
+
+impl SessionFolders {
+    /// The folder a session should use instead of `cwd`, or `None` to leave it alone.
+    async fn relocate(&self, cwd: &Path) -> Option<PathBuf> {
+        // A relative folder already starts from the agent's own.
+        if cwd.is_relative() {
+            return None;
+        }
+        let checkout = checkout_of(cwd).await;
+        if checkout.is_some() && checkout == self.chosen.canonicalize().ok() {
+            return None;
+        }
+        let relative = cwd.ancestors().find_map(|dir| {
+            let inside = dir.canonicalize().ok()?.join(cwd.strip_prefix(dir).ok()?);
+            Some(inside.strip_prefix(&self.source).ok()?.to_path_buf())
+        });
+        match relative {
+            Some(relative) if checkout.as_ref() == Some(&self.source) => {
+                // Collecting avoids the trailing slash that joining an empty path adds.
+                Some(self.chosen.join(relative).components().collect())
+            }
+            _ => {
+                eprintln!(
+                    "[acp-router] session folder {} is outside {}; the session will use it as it is",
+                    cwd.display(),
+                    self.source.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Moves the `cwd` of an ACP `session/*` request.
+    async fn rewrite(&self, line: String) -> String {
+        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+            return line;
+        };
+        let is_session = msg["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("session/"));
+        let Some(cwd) = msg["params"]["cwd"].as_str().filter(|_| is_session) else {
+            return line;
+        };
+        let Some(folder) = self.relocate(Path::new(cwd)).await else {
+            return line;
+        };
+        msg["params"]["cwd"] = json!(folder);
+        msg.to_string()
     }
 }
 
@@ -114,10 +184,8 @@ fn maybe_inject_mcp(line: &str, mcp_name: &str, mcp_url: Option<&str>) -> String
 fn acquire_args(task: &str, owner_pid: u32) -> Vec<String> {
     vec![
         "acquire".into(),
-        "--task".into(),
-        task.into(),
-        "--pid".into(),
-        owner_pid.to_string(),
+        format!("--task={task}"),
+        format!("--pid={owner_pid}"),
         "--json".into(),
     ]
 }
@@ -144,6 +212,16 @@ async fn resolve_worktree_dir(base_cwd: &PathBuf, task: &str) -> Result<PathBuf,
     Ok(PathBuf::from(path_str))
 }
 
+async fn release_worktree(base_cwd: &Path, task: &str) {
+    let _ = Command::new("smart-worktree")
+        .arg("release")
+        .arg(format!("--task={task}"))
+        .arg(format!("--pid={}", std::process::id()))
+        .current_dir(base_cwd)
+        .output()
+        .await;
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -159,15 +237,22 @@ async fn main() -> ExitCode {
         },
     };
 
+    let task = cli
+        .task
+        .unwrap_or_else(|| format!("acp-session-{}", std::process::id()));
+
     let effective_cwd = if cli.auto_worktree {
-        match resolve_worktree_dir(&base_cwd, &cli.task).await {
+        match resolve_worktree_dir(&base_cwd, &task).await {
             Ok(p) => {
                 eprintln!("[acp-router] smart-worktree selected: {}", p.display());
                 p
             }
             Err(e) => {
-                eprintln!("[acp-router] smart-worktree warning ({e}); falling back to current dir");
-                base_cwd.clone()
+                eprintln!("[acp-router] could not get a folder to work in: {e}");
+                if e.contains("not a git repository") {
+                    eprintln!("[acp-router] outside a git repository, run without --auto-worktree");
+                }
+                return ExitCode::FAILURE;
             }
         }
     } else {
@@ -198,6 +283,9 @@ async fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[acp-router] failed to spawn '{program}': {e}");
+            if cli.auto_worktree {
+                release_worktree(&base_cwd, &task).await;
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -207,12 +295,22 @@ async fn main() -> ExitCode {
 
     let mcp_name = cli.mcp_name.clone();
     let mcp_url = cli.mcp_url.clone();
+    let session_folders = match cli.auto_worktree {
+        true => checkout_of(&base_cwd).await.map(|source| SessionFolders {
+            source,
+            chosen: effective_cwd,
+        }),
+        false => None,
+    };
 
     // Forward client stdin -> agent stdin (injecting MCP on session/new)
     let client_to_agent = tokio::spawn(async move {
         let mut reader = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = reader.next_line().await {
-            let rewritten = maybe_inject_mcp(&line, &mcp_name, mcp_url.as_deref());
+            let mut rewritten = maybe_inject_mcp(&line, &mcp_name, mcp_url.as_deref());
+            if let Some(folders) = &session_folders {
+                rewritten = folders.rewrite(rewritten).await;
+            }
             if child_stdin.write_all(rewritten.as_bytes()).await.is_err() {
                 break;
             }
@@ -244,11 +342,7 @@ async fn main() -> ExitCode {
     let _ = tokio::time::timeout(DRAIN_LIMIT, agent_to_client).await;
 
     if cli.auto_worktree {
-        let _ = Command::new("smart-worktree")
-            .args(["release", "--task", &cli.task])
-            .current_dir(&base_cwd)
-            .output()
-            .await;
+        release_worktree(&base_cwd, &task).await;
     }
 
     // Returning would wait for the blocked stdin read, which ends only when the client
@@ -276,8 +370,27 @@ mod tests {
     fn acquires_lock_for_the_given_owner() {
         assert_eq!(
             acquire_args("fix", 42),
-            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+            ["acquire", "--task=fix", "--pid=42", "--json"]
         );
+    }
+
+    #[tokio::test]
+    async fn leaves_requests_without_a_session_folder_untouched() {
+        let folders = SessionFolders {
+            source: "/source".into(),
+            chosen: "/chosen".into(),
+        };
+        for line in [
+            r#"{ "method": "initialize", "params": {"cwd": "/source"} }"#,
+            r#"{ "method": "session/new" }"#,
+            r#"{ "method": "session/new", "params": [] }"#,
+            r#"{ "method": "session/new", "params": {"cwd": 1} }"#,
+            r#"{ "method": "session/new", "params": {"cwd": "src"} }"#,
+            "[]",
+            "not json",
+        ] {
+            assert_eq!(folders.rewrite(line.into()).await, line);
+        }
     }
 
     #[test]
