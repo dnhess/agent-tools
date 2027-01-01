@@ -86,7 +86,10 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn read_graphiti_url_from_chezmoi() -> Option<String> {
-    let path = home_dir()?.join(".config").join("chezmoi").join("chezmoi.toml");
+    let path = home_dir()?
+        .join(".config")
+        .join("chezmoi")
+        .join("chezmoi.toml");
     let text = fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -118,7 +121,11 @@ fn derive_health_url(mcp_url: &str) -> String {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -266,7 +273,11 @@ fn main() -> ExitCode {
             let g = detect_group_id(group.as_deref(), None);
             cmd_add(&mcp_url, &g, &name, &body, cli.json)
         }
-        Commands::Handoff { summary, group, repo } => {
+        Commands::Handoff {
+            summary,
+            group,
+            repo,
+        } => {
             let g = detect_group_id(group.as_deref(), repo.as_deref());
             cmd_handoff(&mcp_url, &g, &summary, repo.as_deref(), cli.json)
         }
@@ -308,7 +319,10 @@ fn cmd_status(mcp_url: &str, as_json: bool) -> Result<(), String> {
         println!("URL:    {mcp_url}");
         println!(
             "Health: {}",
-            health.get("status").and_then(|v| v.as_str()).unwrap_or("unknown")
+            health
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
         );
         println!(
             "MCP:    {}",
@@ -468,7 +482,8 @@ fn cmd_handoff(
     let commits = run_git(&cwd, &["log", "-n", "5", "--oneline"]).unwrap_or_default();
     let dirty = run_git(&cwd, &["status", "--short"]).unwrap_or_default();
 
-    let mut body = format!("Cross-agent handoff for repo '{group}' (branch: {branch}).\nSummary: {summary}\n");
+    let mut body =
+        format!("Cross-agent handoff for repo '{group}' (branch: {branch}).\nSummary: {summary}\n");
     if !commits.is_empty() {
         body.push_str("\nRecent commits:\n");
         body.push_str(&commits);
@@ -519,7 +534,8 @@ mod tests {
 
     #[test]
     fn parses_sse_mcp_payload() {
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
+        let sse =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n\n";
         let v = parse_mcp_body(sse).unwrap();
         assert_eq!(v["result"]["ok"], true);
     }

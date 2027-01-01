@@ -119,13 +119,29 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn acquire_worktree(repo: &Path, slug: &str, force: bool) -> Result<(PathBuf, Option<String>), String> {
-    let mut args = vec!["acquire", "--task", slug, "--json"];
+/// `owner_pid` must outlive the agent run, or smart-worktree treats the lock as stale.
+fn acquire_args(slug: &str, owner_pid: u32, force: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "acquire".into(),
+        "--task".into(),
+        slug.into(),
+        "--pid".into(),
+        owner_pid.to_string(),
+        "--json".into(),
+    ];
     if force {
-        args.push("--force-worktree");
+        args.push("--force-worktree".into());
     }
+    args
+}
+
+fn acquire_worktree(
+    repo: &Path,
+    slug: &str,
+    force: bool,
+) -> Result<(PathBuf, Option<String>), String> {
     let out = Command::new("smart-worktree")
-        .args(&args)
+        .args(acquire_args(slug, std::process::id(), force))
         .current_dir(repo)
         .output()
         .map_err(|e| format!("failed to run smart-worktree: {e}"))?;
@@ -288,7 +304,14 @@ fn main() -> ExitCode {
         println!("[dry-run] Task:    {slug}");
         println!("[dry-run] Repo:    {}", base_repo.display());
         println!("[dry-run] Agent:   {program} {}", args[0]);
-        println!("[dry-run] Mode:    {}", if cli.in_place { "in-place" } else { "smart-worktree" });
+        println!(
+            "[dry-run] Mode:    {}",
+            if cli.in_place {
+                "in-place"
+            } else {
+                "smart-worktree"
+            }
+        );
         println!("[dry-run] Report:  {}", report_path.display());
         return ExitCode::SUCCESS;
     }
@@ -306,7 +329,10 @@ fn main() -> ExitCode {
     };
 
     let started = now_unix();
-    println!("[agent-overnight] Running '{slug}' with {program} in {}...", workdir.display());
+    println!(
+        "[agent-overnight] Running '{slug}' with {program} in {}...",
+        workdir.display()
+    );
     let output = Command::new(program)
         .args(&args)
         .current_dir(&workdir)
@@ -326,7 +352,11 @@ fn main() -> ExitCode {
             String::from_utf8_lossy(&o.stdout).to_string(),
             String::from_utf8_lossy(&o.stderr).to_string(),
         ),
-        Err(e) => (-1, String::new(), format!("failed to execute {program}: {e}")),
+        Err(e) => (
+            -1,
+            String::new(),
+            format!("failed to execute {program}: {e}"),
+        ),
     };
 
     let diff_stat = git_diff_stat(&workdir);
@@ -343,7 +373,11 @@ fn main() -> ExitCode {
         workdir.display(),
         branch.as_deref().unwrap_or("(in-place)"),
         finished.saturating_sub(started),
-        if diff_stat.is_empty() { "(no diff)" } else { &diff_stat },
+        if diff_stat.is_empty() {
+            "(no diff)"
+        } else {
+            &diff_stat
+        },
         stdout.trim(),
         stderr.trim()
     );
@@ -352,7 +386,10 @@ fn main() -> ExitCode {
         eprintln!("Error writing report '{}': {e}", report_path.display());
         return ExitCode::FAILURE;
     }
-    println!("[agent-overnight] Wrote report to {}", report_path.display());
+    println!(
+        "[agent-overnight] Wrote report to {}",
+        report_path.display()
+    );
 
     if cli.record_memory {
         let summary = format!(
@@ -362,7 +399,13 @@ fn main() -> ExitCode {
             if diff_stat.is_empty() { "none" } else { diff_stat.lines().last().unwrap_or("changes") }
         );
         let _ = Command::new("agent-mem")
-            .args(["add", "--name", &format!("overnight-{slug}"), "--body", &summary])
+            .args([
+                "add",
+                "--name",
+                &format!("overnight-{slug}"),
+                "--body",
+                &summary,
+            ])
             .current_dir(&base_repo)
             .output();
     }
@@ -387,6 +430,18 @@ mod tests {
         let (p2, a2) = build_agent_invocation(&AgentKind::Codex, "hello");
         assert_eq!(p2, "codex");
         assert_eq!(a2, vec!["exec", "hello"]);
+    }
+
+    #[test]
+    fn acquires_lock_for_the_given_owner() {
+        assert_eq!(
+            acquire_args("fix", 42, false),
+            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+        );
+        assert_eq!(
+            acquire_args("fix", 42, true).last().map(String::as_str),
+            Some("--force-worktree")
+        );
     }
 
     #[test]

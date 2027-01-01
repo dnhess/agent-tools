@@ -1,12 +1,16 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser, Debug)]
-#[command(name = "smart-worktree", version, about = "Opt-in git worktree manager for AI coding agents")]
+#[command(
+    name = "smart-worktree",
+    version,
+    about = "Opt-in git worktree manager for AI coding agents"
+)]
 struct Cli {
     /// Repository path (defaults to current working directory)
     #[arg(long, global = true)]
@@ -28,6 +32,11 @@ enum Commands {
         #[arg(long)]
         task: String,
 
+        /// PID of the long-lived process that owns the lock; the lock is stale once it exits.
+        /// Without it the lock lasts until release or --stale-hours
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        pid: Option<u32>,
+
         /// Force creating a worktree even if repo is clean and idle
         #[arg(long)]
         force_worktree: bool,
@@ -36,7 +45,7 @@ enum Commands {
         #[arg(long, default_value = ".worktrees")]
         worktree_dir: String,
 
-        /// Auto-reap locks older than this many hours (or whose PID is dead)
+        /// Auto-reap locks older than this many hours (or whose owner PID is dead)
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
@@ -48,7 +57,7 @@ enum Commands {
     },
     /// Show repository cleanliness, active locks, and worktrees
     Status {
-        /// Hours after which a lock is considered stale even if PID check is unavailable
+        /// Hours after which a lock is considered stale even if its owner PID is alive or unknown
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
@@ -70,13 +79,13 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
-        /// Auto-reap locks older than this many hours (or whose PID is dead)
+        /// Auto-reap locks older than this many hours (or whose owner PID is dead)
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
     /// Prune stale git worktree metadata and dead agent locks
     Prune {
-        /// Auto-reap locks older than this many hours (or whose PID is dead)
+        /// Auto-reap locks older than this many hours (or whose owner PID is dead)
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
@@ -87,7 +96,8 @@ struct AgentLock {
     task: String,
     mode: String,
     path: String,
-    pid: u32,
+    /// Long-lived owner; `None` means the lock lasts until release or expiry.
+    pid: Option<u32>,
     created_at_unix: u64,
 }
 
@@ -95,7 +105,7 @@ struct AgentLock {
 struct LockStatus {
     #[serde(flatten)]
     lock: AgentLock,
-    pid_alive: bool,
+    pid_alive: Option<bool>,
     stale: bool,
 }
 
@@ -182,10 +192,29 @@ fn git_common_dir(root: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn locks_path(root: &Path) -> Result<PathBuf, String> {
+    Ok(git_common_dir(root)?.join("agent-locks"))
+}
+
 fn locks_dir(root: &Path) -> Result<PathBuf, String> {
-    let dir = git_common_dir(root)?.join("agent-locks");
+    let dir = locks_path(root)?;
     fs::create_dir_all(&dir).map_err(|e| format!("failed to create lock dir: {e}"))?;
     Ok(dir)
+}
+
+/// Serializes lock changes between processes until the returned file is dropped.
+/// The OS frees it if the process dies. The file itself must never be deleted:
+/// a waiter could then hold a lock on the old file while another locks a new one.
+fn guard_locks(lock_dir: &Path) -> Result<File, String> {
+    let path = lock_dir.join("guard.lock");
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    fs4::FileExt::lock(&file).map_err(|e| format!("failed to lock {}: {e}", path.display()))?;
+    Ok(file)
 }
 
 fn read_locks(lock_dir: &Path) -> Vec<(PathBuf, AgentLock)> {
@@ -241,10 +270,10 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-fn is_lock_stale(lock: &AgentLock, now: u64, max_age_secs: u64) -> (bool, bool) {
-    let alive = is_pid_alive(lock.pid);
+fn is_lock_stale(lock: &AgentLock, now: u64, max_age_secs: u64) -> (Option<bool>, bool) {
+    let alive = lock.pid.map(is_pid_alive);
     let expired = max_age_secs > 0 && now.saturating_sub(lock.created_at_unix) > max_age_secs;
-    (alive, !alive || expired)
+    (alive, alive == Some(false) || expired)
 }
 
 fn reap_stale_locks(lock_dir: &Path, stale_hours: u64, dry_run: bool) -> Vec<String> {
@@ -337,10 +366,19 @@ fn main() -> ExitCode {
     let res = match cli.command {
         Commands::Acquire {
             task,
+            pid,
             force_worktree,
             worktree_dir,
             stale_hours,
-        } => handle_acquire(&root, &task, force_worktree, &worktree_dir, stale_hours, cli.json),
+        } => handle_acquire(
+            &root,
+            &task,
+            pid,
+            force_worktree,
+            &worktree_dir,
+            stale_hours,
+            cli.json,
+        ),
         Commands::Release { task } => handle_release(&root, &task, cli.json),
         Commands::Status { stale_hours } => handle_status(&root, stale_hours, cli.json),
         Commands::Cleanup {
@@ -349,7 +387,15 @@ fn main() -> ExitCode {
             dry_run,
             all,
             stale_hours,
-        } => handle_cleanup(&root, &worktree_dir, base.as_deref(), dry_run, all, stale_hours, cli.json),
+        } => handle_cleanup(
+            &root,
+            &worktree_dir,
+            base.as_deref(),
+            dry_run,
+            all,
+            stale_hours,
+            cli.json,
+        ),
         Commands::Prune { stale_hours } => handle_prune(&root, stale_hours, cli.json),
     };
 
@@ -365,6 +411,7 @@ fn main() -> ExitCode {
 fn handle_acquire(
     root: &Path,
     task: &str,
+    pid: Option<u32>,
     force_worktree: bool,
     worktree_dir: &str,
     stale_hours: u64,
@@ -372,6 +419,7 @@ fn handle_acquire(
 ) -> Result<(), String> {
     let slug = sanitize_slug(task);
     let ldir = locks_dir(root)?;
+    let _guard = guard_locks(&ldir)?;
     let reaped_stale_locks = reap_stale_locks(&ldir, stale_hours, false);
     let existing_locks = read_locks(&ldir);
     let other_active = existing_locks.iter().any(|(_, l)| l.task != slug);
@@ -382,11 +430,17 @@ fn handle_acquire(
     let (use_worktree, reason) = if force_worktree {
         (true, "force_worktree flag requested".to_string())
     } else if other_active {
-        (true, "another active agent lock exists in this repository".to_string())
+        (
+            true,
+            "another active agent lock exists in this repository".to_string(),
+        )
     } else if is_dirty {
         (true, "working tree has uncommitted changes".to_string())
     } else {
-        (false, "working tree is clean and no other agent lock is active".to_string())
+        (
+            false,
+            "working tree is clean and no other agent lock is active".to_string(),
+        )
     };
 
     let (target_path, branch, mode) = if use_worktree {
@@ -412,7 +466,7 @@ fn handle_acquire(
         task: slug,
         mode: mode.clone(),
         path: target_path.to_string_lossy().to_string(),
-        pid: std::process::id(),
+        pid,
         created_at_unix: now_unix(),
     };
     let lock_json = serde_json::to_string_pretty(&lock).map_err(|e| e.to_string())?;
@@ -431,7 +485,10 @@ fn handle_acquire(
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else {
         if !result.reaped_stale_locks.is_empty() {
-            println!("Reaped stale locks: {}", result.reaped_stale_locks.join(", "));
+            println!(
+                "Reaped stale locks: {}",
+                result.reaped_stale_locks.join(", ")
+            );
         }
         println!("Mode:   {}", result.mode);
         println!("Reason: {}", result.reason);
@@ -445,7 +502,9 @@ fn handle_acquire(
 
 fn handle_release(root: &Path, task: &str, as_json: bool) -> Result<(), String> {
     let slug = sanitize_slug(task);
-    let lock_path = locks_dir(root)?.join(format!("{slug}.json"));
+    let ldir = locks_dir(root)?;
+    let _guard = guard_locks(&ldir)?;
+    let lock_path = ldir.join(format!("{slug}.json"));
     let existed = lock_path.exists();
     if existed {
         fs::remove_file(&lock_path).map_err(|e| format!("failed to remove lock: {e}"))?;
@@ -502,10 +561,18 @@ fn handle_status(root: &Path, stale_hours: u64, as_json: bool) -> Result<(), Str
         println!("Dirty files:  {}", status.dirty_files);
         println!("Active locks: {}", status.active_locks.len());
         for l in &status.active_locks {
-            let tag = if l.stale { "STALE" } else { "alive" };
+            let tag = match (l.stale, l.pid_alive) {
+                (true, _) => "STALE",
+                (false, Some(_)) => "alive",
+                (false, None) => "held",
+            };
+            let owner = l
+                .lock
+                .pid
+                .map_or_else(|| "no pid".to_string(), |p| format!("pid {p}"));
             println!(
-                "  - [{}|{}] {} (pid {}) -> {}",
-                l.lock.mode, tag, l.lock.task, l.lock.pid, l.lock.path
+                "  - [{}|{}] {} ({owner}) -> {}",
+                l.lock.mode, tag, l.lock.task, l.lock.path
             );
         }
         println!("Worktrees:");
@@ -525,21 +592,31 @@ fn handle_cleanup(
     stale_hours: u64,
     as_json: bool,
 ) -> Result<(), String> {
-    let ldir = locks_dir(root)?;
+    // A dry run must not create the lock folder or the guard file.
+    let (ldir, _guard) = if dry_run {
+        (locks_path(root)?, None)
+    } else {
+        let ldir = locks_dir(root)?;
+        let guard = guard_locks(&ldir)?;
+        (ldir, Some(guard))
+    };
     let reaped_stale_locks = reap_stale_locks(&ldir, stale_hours, dry_run);
     let base_branch = detect_base_branch(root, base);
 
     let merged_out = run_git(root, &["branch", "--merged", &base_branch]).unwrap_or_default();
     let merged_branches: Vec<String> = merged_out
         .lines()
-        .map(|l| l.trim().trim_start_matches("* ").trim_start_matches("+ ").to_string())
+        .map(|l| {
+            l.trim()
+                .trim_start_matches("* ")
+                .trim_start_matches("+ ")
+                .to_string()
+        })
         .collect();
 
     let wt_porcelain = run_git(root, &["worktree", "list", "--porcelain"])?;
     let wt_base = root.join(worktree_dir);
-    let wt_base_norm = wt_base
-        .canonicalize()
-        .unwrap_or_else(|_| wt_base.clone());
+    let wt_base_norm = wt_base.canonicalize().unwrap_or_else(|_| wt_base.clone());
 
     let mut items = Vec::new();
     for wt in parse_porcelain_worktrees(&wt_porcelain) {
@@ -638,6 +715,7 @@ fn handle_cleanup(
 
 fn handle_prune(root: &Path, stale_hours: u64, as_json: bool) -> Result<(), String> {
     let ldir = locks_dir(root)?;
+    let _guard = guard_locks(&ldir)?;
     let reaped = reap_stale_locks(&ldir, stale_hours, false);
     run_git(root, &["worktree", "prune"])?;
     if as_json {
@@ -671,22 +749,22 @@ mod tests {
             task: "old".into(),
             mode: "in-place".into(),
             path: "/tmp".into(),
-            pid: 0,
+            pid: Some(0),
             created_at_unix: now_unix(),
         };
         let (alive, stale) = is_lock_stale(&dead, now_unix(), 3600);
-        assert!(!alive);
+        assert_eq!(alive, Some(false));
         assert!(stale);
 
         let expired = AgentLock {
             task: "expired".into(),
             mode: "in-place".into(),
             path: "/tmp".into(),
-            pid: std::process::id(),
+            pid: Some(std::process::id()),
             created_at_unix: 100,
         };
         let (alive2, stale2) = is_lock_stale(&expired, now_unix(), 3600);
-        assert!(alive2);
+        assert_eq!(alive2, Some(true));
         assert!(stale2);
     }
 

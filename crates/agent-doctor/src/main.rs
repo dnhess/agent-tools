@@ -67,7 +67,10 @@ fn first_line(s: &str) -> String {
 }
 
 fn read_chezmoi_graphiti_url() -> Option<String> {
-    let path = home_dir()?.join(".config").join("chezmoi").join("chezmoi.toml");
+    let path = home_dir()?
+        .join(".config")
+        .join("chezmoi")
+        .join("chezmoi.toml");
     let text = fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -195,7 +198,10 @@ fn check_graphiti(checks: &mut Vec<CheckItem>) {
         format!("{trimmed}/health")
     };
 
-    match ureq::get(&health_url).timeout(Duration::from_secs(4)).call() {
+    match ureq::get(&health_url)
+        .timeout(Duration::from_secs(4))
+        .call()
+    {
         Ok(resp) => {
             let body = resp.into_string().unwrap_or_default();
             let healthy = body.contains("healthy");
@@ -319,10 +325,7 @@ fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
         wt_count = entries.flatten().filter(|e| e.path().is_dir()).count();
     }
     if lock_count > 0 || wt_count > 0 {
-        let name = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repo");
+        let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
         checks.push(CheckItem {
             name: format!("worktrees:{name}"),
             status: "WARN".into(),
