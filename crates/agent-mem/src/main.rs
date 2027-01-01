@@ -536,4 +536,39 @@ mod tests {
         let v = parse_mcp_body(sse).unwrap();
         assert_eq!(v["result"]["ok"], true);
     }
+
+    #[test]
+    fn health_url_is_appended_when_the_url_has_no_mcp_suffix() {
+        assert_eq!(derive_health_url("http://host:1"), "http://host:1/health");
+    }
+
+    #[test]
+    fn parses_plain_json_payload() {
+        let v = parse_mcp_body(" {\"result\":{\"ok\":true}}\n").unwrap();
+        assert_eq!(v["result"]["ok"], true);
+    }
+
+    #[test]
+    fn sse_uses_the_last_json_event_and_skips_other_data() {
+        let sse = "data: {\"id\":1}\n\ndata: {\"id\":2}\n\ndata: [DONE]\n\n";
+        assert_eq!(parse_mcp_body(sse).unwrap()["id"], 2);
+    }
+
+    #[test]
+    fn rejects_bodies_without_valid_json() {
+        for (body, reason) in [
+            ("<html>", "unexpected MCP response: <html>"),
+            ("{oops", "invalid JSON"),
+            ("data: {oops", "invalid SSE JSON"),
+        ] {
+            let err = parse_mcp_body(body).unwrap_err();
+            assert!(err.starts_with(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn group_id_is_lowercased_or_global_when_the_folder_has_no_name() {
+        assert_eq!(detect_group_id(Some("DotFiles"), None), "dotfiles");
+        assert_eq!(detect_group_id(None, Some(Path::new("/"))), "global");
+    }
 }

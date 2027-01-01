@@ -280,4 +280,50 @@ mod tests {
         let out = maybe_inject_mcp(req, "graphiti", Some("http://127.0.0.1:8000/mcp/"));
         assert_eq!(out, req);
     }
+
+    const URL: &str = "http://127.0.0.1:8000/mcp/";
+
+    /// Sends a `session/new` with these params through injection of "graphiti".
+    fn inject_into(params: Value) -> Value {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": params});
+        let out = maybe_inject_mcp(&req.to_string(), "graphiti", Some(URL));
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[test]
+    fn creates_the_server_list_and_keeps_the_rest_of_the_request() {
+        let entry = json!({"type": "http", "name": "graphiti", "url": URL, "headers": []});
+        assert_eq!(
+            inject_into(json!({"cwd": "/tmp"})),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {"cwd": "/tmp", "mcpServers": [entry]},
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_the_clients_own_server_of_the_same_name() {
+        let params =
+            json!({"mcpServers": [{"name": "other"}, {"name": "graphiti", "url": "mine"}]});
+        assert_eq!(inject_into(params.clone())["params"], params);
+    }
+
+    #[test]
+    fn adds_to_differently_named_servers() {
+        let out = inject_into(json!({"mcpServers": [{"name": "other"}]}));
+        let servers = out["params"]["mcpServers"].as_array().unwrap();
+        let names: Vec<_> = servers.iter().map(|s| &s["name"]).collect();
+        assert_eq!(names, ["other", "graphiti"]);
+    }
+
+    #[test]
+    fn leaves_lines_untouched_without_a_url_or_valid_json() {
+        let req = r#"{ "method": "session/new", "params": {} }"#;
+        assert_eq!(maybe_inject_mcp(req, "graphiti", None), req);
+        let broken = r#"{"method":"session/new","params":{"#;
+        assert_eq!(maybe_inject_mcp(broken, "graphiti", Some(URL)), broken);
+    }
 }
