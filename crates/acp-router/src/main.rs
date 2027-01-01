@@ -105,9 +105,21 @@ fn maybe_inject_mcp(line: &str, mcp_name: &str, mcp_url: Option<&str>) -> String
     serde_json::to_string(&msg).unwrap_or_else(|_| line.to_string())
 }
 
+/// `owner_pid` must outlive the agent session, or smart-worktree treats the lock as stale.
+fn acquire_args(task: &str, owner_pid: u32) -> Vec<String> {
+    vec![
+        "acquire".into(),
+        "--task".into(),
+        task.into(),
+        "--pid".into(),
+        owner_pid.to_string(),
+        "--json".into(),
+    ]
+}
+
 async fn resolve_worktree_dir(base_cwd: &PathBuf, task: &str) -> Result<PathBuf, String> {
     let output = Command::new("smart-worktree")
-        .args(["acquire", "--task", task, "--json"])
+        .args(acquire_args(task, std::process::id()))
         .current_dir(base_cwd)
         .output()
         .await
@@ -249,6 +261,14 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0]["name"], "graphiti");
         assert_eq!(servers[0]["url"], "http://127.0.0.1:8000/mcp/");
+    }
+
+    #[test]
+    fn acquires_lock_for_the_given_owner() {
+        assert_eq!(
+            acquire_args("fix", 42),
+            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+        );
     }
 
     #[test]
