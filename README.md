@@ -58,8 +58,10 @@ Unattended run wrapper that acquires an opt-in `smart-worktree`, executes `claud
 
 ```sh
 agent-overnight --task refactor-auth --prompt-file prompt.md --agent claude --record-memory
-agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir ~/my-repo
+agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir /home/you/my-repo
 ```
+
+Give `--remote-dir` as an absolute path on the remote machine, because `~` is expanded by your local shell or passed through quoted, never expanded to the remote home directory.
 
 ## Checks
 
