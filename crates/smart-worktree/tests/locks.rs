@@ -1246,7 +1246,10 @@ fn a_folder_that_stopped_being_the_tasks_worktree_is_refused() {
             let error = repo.error(&args);
 
             let case = format!("held: {held}, {how}: {error}");
-            assert!(error.contains(first["path"].as_str().unwrap()), "{case}");
+            // On Windows git writes paths with forward slashes.
+            let slashes = |text: &str| text.replace('\\', "/");
+            let named = slashes(first["path"].as_str().unwrap());
+            assert!(slashes(&error).contains(&named), "{case}");
             assert!(error.contains("no longer recognises it"), "{case}");
             let root = git_out(&repo.dir, &["rev-parse", "--show-toplevel"]);
             let repair = format!("git -C \"{root}\" worktree repair");
