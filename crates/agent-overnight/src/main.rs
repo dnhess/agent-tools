@@ -119,13 +119,25 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn acquire_worktree(repo: &Path, slug: &str, force: bool) -> Result<(PathBuf, Option<String>), String> {
-    let mut args = vec!["acquire", "--task", slug, "--json"];
+/// `owner_pid` must outlive the agent run, or smart-worktree treats the lock as stale.
+fn acquire_args(slug: &str, owner_pid: u32, force: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "acquire".into(),
+        "--task".into(),
+        slug.into(),
+        "--pid".into(),
+        owner_pid.to_string(),
+        "--json".into(),
+    ];
     if force {
-        args.push("--force-worktree");
+        args.push("--force-worktree".into());
     }
+    args
+}
+
+fn acquire_worktree(repo: &Path, slug: &str, force: bool) -> Result<(PathBuf, Option<String>), String> {
     let out = Command::new("smart-worktree")
-        .args(&args)
+        .args(acquire_args(slug, std::process::id(), force))
         .current_dir(repo)
         .output()
         .map_err(|e| format!("failed to run smart-worktree: {e}"))?;
@@ -387,6 +399,18 @@ mod tests {
         let (p2, a2) = build_agent_invocation(&AgentKind::Codex, "hello");
         assert_eq!(p2, "codex");
         assert_eq!(a2, vec!["exec", "hello"]);
+    }
+
+    #[test]
+    fn acquires_lock_for_the_given_owner() {
+        assert_eq!(
+            acquire_args("fix", 42, false),
+            ["acquire", "--task", "fix", "--pid", "42", "--json"]
+        );
+        assert_eq!(
+            acquire_args("fix", 42, true).last().map(String::as_str),
+            Some("--force-worktree")
+        );
     }
 
     #[test]

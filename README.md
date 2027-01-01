@@ -7,7 +7,7 @@ Designed to pair with a [`chezmoi`](https://www.chezmoi.io/) dotfiles repo: tagg
 ## Included Binaries
 
 ### 1. `smart-worktree`
-Deterministic opt-in git worktree manager (**in-place by default, `.worktrees/<slug>` on conflict**) with automatic dead-PID/TTL stale-lock reaping and merged-worktree cleanup:
+Deterministic opt-in git worktree manager (**in-place by default, `.worktrees/<slug>` on conflict**) with stale-lock reaping and merged-worktree cleanup:
 
 ```sh
 smart-worktree acquire --task fix-auth --json
@@ -16,6 +16,8 @@ smart-worktree release --task fix-auth
 smart-worktree cleanup --dry-run
 smart-worktree prune
 ```
+
+`acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
 
 ### 2. `acp-router`
 Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch and automatic Graphiti MCP injection into `session/new`.
