@@ -270,7 +270,10 @@ fn main() -> ExitCode {
             let g = detect_group_id(group.as_deref(), repo.as_deref());
             cmd_handoff(&mcp_url, &g, &summary, repo.as_deref(), cli.json)
         }
-        Commands::Clear { group, yes } => cmd_clear(&mcp_url, &group, yes, cli.json),
+        Commands::Clear { group, yes } => {
+            let g = detect_group_id(Some(&group), None);
+            cmd_clear(&mcp_url, &g, yes, cli.json)
+        }
     };
 
     match res {
