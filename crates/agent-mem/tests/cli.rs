@@ -218,6 +218,16 @@ fn clear_with_yes_clears_only_the_named_group() {
 }
 
 #[test]
+fn clear_targets_the_lowercase_name_that_add_stores_under() {
+    let server = FakeGraphiti::replying(json!({}));
+    run(&server, &["clear", "--group", "DotFiles", "--yes"]);
+    assert_eq!(
+        server.only_tool_call().1,
+        json!({ "group_ids": ["dotfiles"] })
+    );
+}
+
+#[test]
 fn clear_needs_an_explicit_group() {
     let server = FakeGraphiti::replying(json!({}));
     let err = run_err(&server, &["clear", "--yes"]);

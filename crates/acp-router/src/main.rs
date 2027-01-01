@@ -2,8 +2,13 @@ use clap::{Parser, ValueEnum};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+/// How long to keep forwarding output after the agent exits. Output normally ends at
+/// once; only a process the agent left running can hold it open.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(ValueEnum, Clone, Debug)]
 enum AgentTarget {
@@ -235,7 +240,8 @@ async fn main() -> ExitCode {
 
     let status = child.wait().await;
     client_to_agent.abort();
-    agent_to_client.abort();
+    // The agent's last lines may still be in the pipe, so let them through first.
+    let _ = tokio::time::timeout(DRAIN_LIMIT, agent_to_client).await;
 
     if cli.auto_worktree {
         let _ = Command::new("smart-worktree")
@@ -245,10 +251,10 @@ async fn main() -> ExitCode {
             .await;
     }
 
-    match status {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
+    // Returning would wait for the blocked stdin read, which ends only when the client
+    // disconnects, so exit directly.
+    let succeeded = status.is_ok_and(|s| s.success());
+    std::process::exit(if succeeded { 0 } else { 1 })
 }
 
 #[cfg(test)]

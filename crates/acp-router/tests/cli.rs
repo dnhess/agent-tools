@@ -292,6 +292,37 @@ fn agent_failure_is_reported_in_the_exit_code() {
 }
 
 #[test]
+fn output_written_just_before_the_agent_exits_reaches_the_client() {
+    let sandbox = Sandbox::new();
+    sandbox.fake(
+        "opencode",
+        r#"i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo "line $i"; done"#,
+    );
+    let mut cmd = sandbox.router(&[]);
+    cmd.stdin(Stdio::null())
+        .stdout(fs::File::create(sandbox.dir("stdout")).unwrap());
+    assert_eq!(sandbox.spawn(&mut cmd).exit_code(), Some(0));
+    let expected: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+    assert_eq!(sandbox.read("stdout"), expected);
+}
+
+#[test]
+fn router_exits_when_the_agent_dies_while_the_client_is_still_connected() {
+    let sandbox = Sandbox::new();
+    sandbox.fake("opencode", "exit 3");
+    let mut session = sandbox.session(&mut sandbox.router(&[]));
+    assert_eq!(session.router.exit_code(), Some(1));
+    drop(session.stdin);
+}
+
+#[test]
+fn router_exits_even_if_the_agent_leaves_a_process_holding_its_output_open() {
+    let sandbox = Sandbox::new();
+    sandbox.fake("opencode", "/bin/sleep 25 &");
+    assert_eq!(sandbox.run(&[]).0, Some(0));
+}
+
+#[test]
 fn missing_agent_program_fails_and_is_named() {
     let (code, stderr) = Sandbox::new().run(&["--agent", "codex"]);
     assert_eq!(code, Some(1));
