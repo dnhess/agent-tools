@@ -6,7 +6,11 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser, Debug)]
-#[command(name = "smart-worktree", version, about = "Opt-in git worktree manager for AI coding agents")]
+#[command(
+    name = "smart-worktree",
+    version,
+    about = "Opt-in git worktree manager for AI coding agents"
+)]
 struct Cli {
     /// Repository path (defaults to current working directory)
     #[arg(long, global = true)]
@@ -366,7 +370,15 @@ fn main() -> ExitCode {
             force_worktree,
             worktree_dir,
             stale_hours,
-        } => handle_acquire(&root, &task, pid, force_worktree, &worktree_dir, stale_hours, cli.json),
+        } => handle_acquire(
+            &root,
+            &task,
+            pid,
+            force_worktree,
+            &worktree_dir,
+            stale_hours,
+            cli.json,
+        ),
         Commands::Release { task } => handle_release(&root, &task, cli.json),
         Commands::Status { stale_hours } => handle_status(&root, stale_hours, cli.json),
         Commands::Cleanup {
@@ -375,7 +387,15 @@ fn main() -> ExitCode {
             dry_run,
             all,
             stale_hours,
-        } => handle_cleanup(&root, &worktree_dir, base.as_deref(), dry_run, all, stale_hours, cli.json),
+        } => handle_cleanup(
+            &root,
+            &worktree_dir,
+            base.as_deref(),
+            dry_run,
+            all,
+            stale_hours,
+            cli.json,
+        ),
         Commands::Prune { stale_hours } => handle_prune(&root, stale_hours, cli.json),
     };
 
@@ -410,11 +430,17 @@ fn handle_acquire(
     let (use_worktree, reason) = if force_worktree {
         (true, "force_worktree flag requested".to_string())
     } else if other_active {
-        (true, "another active agent lock exists in this repository".to_string())
+        (
+            true,
+            "another active agent lock exists in this repository".to_string(),
+        )
     } else if is_dirty {
         (true, "working tree has uncommitted changes".to_string())
     } else {
-        (false, "working tree is clean and no other agent lock is active".to_string())
+        (
+            false,
+            "working tree is clean and no other agent lock is active".to_string(),
+        )
     };
 
     let (target_path, branch, mode) = if use_worktree {
@@ -459,7 +485,10 @@ fn handle_acquire(
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else {
         if !result.reaped_stale_locks.is_empty() {
-            println!("Reaped stale locks: {}", result.reaped_stale_locks.join(", "));
+            println!(
+                "Reaped stale locks: {}",
+                result.reaped_stale_locks.join(", ")
+            );
         }
         println!("Mode:   {}", result.mode);
         println!("Reason: {}", result.reason);
@@ -577,14 +606,17 @@ fn handle_cleanup(
     let merged_out = run_git(root, &["branch", "--merged", &base_branch]).unwrap_or_default();
     let merged_branches: Vec<String> = merged_out
         .lines()
-        .map(|l| l.trim().trim_start_matches("* ").trim_start_matches("+ ").to_string())
+        .map(|l| {
+            l.trim()
+                .trim_start_matches("* ")
+                .trim_start_matches("+ ")
+                .to_string()
+        })
         .collect();
 
     let wt_porcelain = run_git(root, &["worktree", "list", "--porcelain"])?;
     let wt_base = root.join(worktree_dir);
-    let wt_base_norm = wt_base
-        .canonicalize()
-        .unwrap_or_else(|_| wt_base.clone());
+    let wt_base_norm = wt_base.canonicalize().unwrap_or_else(|_| wt_base.clone());
 
     let mut items = Vec::new();
     for wt in parse_porcelain_worktrees(&wt_porcelain) {
