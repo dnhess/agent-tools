@@ -176,7 +176,10 @@ async fn main() -> ExitCode {
         (prog, rest)
     } else {
         let (p, a) = default_agent_command(&cli.agent);
-        (p.to_string(), a.into_iter().map(|s| s.to_string()).collect())
+        (
+            p.to_string(),
+            a.into_iter().map(|s| s.to_string()).collect(),
+        )
     };
 
     let mut child = match Command::new(&program)

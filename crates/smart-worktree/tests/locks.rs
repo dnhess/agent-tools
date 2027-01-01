@@ -242,7 +242,11 @@ fn zero_is_not_an_owner_pid() {
     let out = repo.run(&["acquire", "--task", "one", "--pid", "0"]);
 
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("invalid value '0'"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("invalid value '0'"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
