@@ -234,14 +234,19 @@ fn auto_worktree_runs_the_agent_there_and_releases_it_even_if_the_agent_fails() 
         sandbox.fake("opencode", agent_exit);
         sandbox.fake_smart_worktree(r#"printf '{"path":"%s"}' "$root/worktree""#);
 
-        let (code, _) = sandbox.run(&["--auto-worktree", "--task", "fix-login"]);
+        let mut cmd = sandbox.router(&["--auto-worktree", "--task", "fix-login"]);
+        let mut router = sandbox.spawn(cmd.stdin(Stdio::null()).stdout(Stdio::null()));
+        // The lock must belong to the router, which outlives the agent session.
+        let owner = router.0.id();
 
-        assert_eq!(code, Some(router_exit));
+        assert_eq!(router.exit_code(), Some(router_exit));
         assert_eq!(
             sandbox.calls(),
             [
                 call(
-                    "smart-worktree [acquire] [--task] [fix-login] [--json]",
+                    &format!(
+                        "smart-worktree [acquire] [--task] [fix-login] [--pid] [{owner}] [--json]"
+                    ),
                     &base
                 ),
                 call("opencode [acp]", &worktree),
