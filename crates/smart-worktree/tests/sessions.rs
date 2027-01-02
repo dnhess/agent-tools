@@ -28,16 +28,34 @@ fn claims(repo: &TestRepo, session: &str, path: &Path) -> bool {
     }
 }
 
-/// Acquires a folder from the shell of an agent session.
-fn acquire_in(repo: &TestRepo, variable: &str, session: &str, task: &str) -> Value {
-    let out = Command::new(smart_worktree())
+/// Claims the checkout for a session, then for each one that started it.
+fn claims_as(repo: &TestRepo, sessions: &[&str], pid: Option<u32>) -> bool {
+    let pid = pid.map(|pid| pid.to_string());
+    let mut args = vec!["claim", "--path", repo.dir.to_str().unwrap()];
+    args.extend(sessions.iter().flat_map(|id| ["--session", id]));
+    args.extend(pid.iter().flat_map(|pid| ["--pid", pid]));
+    let out = repo.run(&args);
+    match out.status.code() {
+        Some(0) => true,
+        Some(REFUSED) => false,
+        _ => panic!("{out:?}"),
+    }
+}
+
+/// Runs `acquire` from the shell of an agent session.
+fn try_acquire_in(repo: &TestRepo, variable: &str, session: &str, task: &str) -> Output {
+    Command::new(smart_worktree())
         .args(["acquire", "--json", "--task", task])
         .current_dir(&repo.dir)
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("CODEX_THREAD_ID")
         .env(variable, session)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn acquire_in(repo: &TestRepo, variable: &str, session: &str, task: &str) -> Value {
+    let out = try_acquire_in(repo, variable, session, task);
     assert!(out.status.success(), "{}", stderr(&out));
     serde_json::from_slice(&out.stdout).unwrap()
 }
@@ -94,18 +112,32 @@ fn a_second_session_cannot_edit_in_the_same_checkout() {
 #[test]
 fn an_agent_started_by_a_session_shares_its_folder() {
     let repo = TestRepo::new();
-    let path = repo.dir.to_str().unwrap();
     assert!(claims(&repo, "outer", &repo.dir));
-    let inner = [
-        "claim",
-        "--session",
-        "inner",
-        "--session",
-        "outer",
-        "--path",
-    ];
-    assert!(repo.run(&[&inner[..], &[path]].concat()).status.success());
+    assert!(claims_as(&repo, &["inner", "outer"], None));
     assert!(!claims(&repo, "inner", &repo.dir));
+}
+
+#[test]
+fn a_shared_claim_outlives_the_agents_that_a_session_starts() {
+    for later in [&["outer"][..], &["sibling", "outer"]] {
+        let repo = TestRepo::new();
+        assert!(claims_as(&repo, &["inner", "outer"], Some(dead_pid())));
+        assert!(claims_as(&repo, later, None));
+        repo.json(&["release", "--session", "inner"]);
+        assert!(!claims(&repo, "stranger", &repo.dir), "{later:?}");
+
+        repo.json(&["release", "--session", "outer"]);
+        assert!(claims(&repo, "stranger", &repo.dir), "{later:?}");
+    }
+}
+
+#[test]
+fn a_resumed_session_takes_its_new_parent_along() {
+    let repo = TestRepo::new();
+    assert!(claims_as(&repo, &["inner", "old"], None));
+    assert!(claims_as(&repo, &["inner", "new"], None));
+    assert!(!claims(&repo, "old", &repo.dir));
+    assert!(claims(&repo, "new", &repo.dir));
 }
 
 #[test]
@@ -128,12 +160,7 @@ fn a_claim_ends_after_half_an_hour_without_edits() {
 #[test]
 fn a_claim_ends_with_its_process() {
     let repo = TestRepo::new();
-    let claim_for = |sessions: &[&str], pid: u32| {
-        let (path, pid) = (repo.dir.to_str().unwrap(), pid.to_string());
-        let mut args = vec!["claim", "--path", path, "--pid", &pid];
-        args.extend(sessions.iter().flat_map(|id| ["--session", id]));
-        assert!(repo.run(&args).status.success());
-    };
+    let claim_for = |sessions: &[&str], pid| assert!(claims_as(&repo, sessions, Some(pid)));
     claim_for(&["first"], dead_pid());
     // The session was resumed in a new process, and then started an agent that has ended.
     claim_for(&["first"], std::process::id());
@@ -143,6 +170,43 @@ fn a_claim_ends_with_its_process() {
     claim_for(&["first"], dead_pid());
     assert!(claims(&repo, "second", &repo.dir));
     assert_eq!(locks(&repo), ["session-second"]);
+}
+
+#[test]
+fn an_edit_that_names_no_process_keeps_the_one_that_runs() {
+    let repo = TestRepo::new();
+    let pid = || repo.read_lock("session-first")["pid"].as_u64();
+    let running = std::process::id();
+    assert!(claims_as(&repo, &["first"], Some(running)));
+    assert!(claims_as(&repo, &["first"], None));
+    assert_eq!(pid(), Some(running.into()));
+
+    // The session was resumed by something that doesn't say which process it is.
+    assert!(claims_as(&repo, &["first"], Some(dead_pid())));
+    assert!(claims_as(&repo, &["first"], None));
+    assert_eq!(pid(), None);
+    assert!(!claims(&repo, "second", &repo.dir));
+}
+
+/// Inside a sandbox, Windows may refuse to say which processes are running.
+#[cfg(windows)]
+#[test]
+fn a_process_that_cannot_be_looked_up_counts_as_running() {
+    let repo = TestRepo::new();
+    // Windows looks next to a program first. This one fails when called like `tasklist`.
+    let folder = repo.dir.join("programs");
+    std::fs::create_dir(&folder).unwrap();
+    let program = folder.join("smart-worktree.exe");
+    std::fs::copy(smart_worktree(), &program).unwrap();
+    std::fs::copy(smart_worktree(), folder.join("tasklist.exe")).unwrap();
+
+    assert!(claims_as(&repo, &["first"], Some(std::process::id())));
+    let out = Command::new(program)
+        .args(["claim", "--session", "second", "--path"])
+        .arg(&repo.dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(REFUSED), "{out:?}");
 }
 
 #[test]
@@ -195,12 +259,80 @@ fn a_claim_sends_other_sessions_to_a_worktree_of_their_own() {
 }
 
 #[test]
-fn a_lock_that_names_no_session_lets_any_session_edit() {
+fn a_task_belongs_to_the_session_that_acquired_it() {
     let repo = TestRepo::new();
-    // acp-router and agent-overnight acquire a folder for an agent they start later.
-    repo.acquire_for("routed", std::process::id());
+    let variable = "CODEX_THREAD_ID";
+    acquire_in(&repo, variable, "first", "fix");
+    acquire_in(&repo, variable, "first", "fix");
+
+    let out = try_acquire_in(&repo, variable, "second", "fix");
+    assert!(!out.status.success());
+    let refusal = stderr(&out);
+    assert!(refusal.contains("release --task \"fix\""), "{refusal}");
     assert!(claims(&repo, "first", &repo.dir));
-    assert_eq!(locks(&repo), ["routed"]);
+
+    // Someone looking up the folder from a plain terminal doesn't take it either.
+    repo.acquire("fix");
+    assert!(!claims(&repo, "second", &repo.dir));
+}
+
+#[test]
+fn the_first_session_to_edit_under_a_lock_without_one_keeps_others_out() {
+    let repo = TestRepo::new();
+    let variable = "CODEX_THREAD_ID";
+    // acp-router and agent-overnight acquire a folder for an agent they start later.
+    repo.acquire("routed");
+    assert!(claims(&repo, "first", &repo.dir));
+    assert!(claims(&repo, "first", &repo.dir));
+    assert!(!claims(&repo, "second", &repo.dir));
+    assert_eq!(locks(&repo), ["routed", "session-first"]);
+
+    // Whoever took the lock can still look up the folder, but another session can't have it.
+    repo.acquire("routed");
+    let out = try_acquire_in(&repo, variable, "second", "routed");
+    assert!(stderr(&out).contains("already in use by task 'session-first'"));
+
+    repo.json(&["release", "--task", "routed"]);
+    assert!(locks(&repo).is_empty());
+}
+
+#[test]
+fn releasing_a_task_keeps_claims_on_other_folders() {
+    let repo = TestRepo::new();
+    let other = repo.dir.join("other");
+    repo.git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    repo.acquire("routed");
+    assert!(claims(&repo, "first", &other));
+    repo.json(&["release", "--task", "routed"]);
+    assert_eq!(locks(&repo), ["session-first"]);
+
+    // Without a lock of its own, a task can't move in with a session.
+    repo.json(&["release", "--task", "session-first"]);
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        ".worktrees/late",
+        "-b",
+        "agent/late",
+    ]);
+    assert!(claims(&repo, "first", &repo.worktree("late")));
+    let error = repo.error(&["acquire", "--task", "late"]);
+    assert!(
+        error.contains("already in use by task 'session-first'"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_task_cannot_take_the_name_of_a_claim() {
+    let repo = TestRepo::new();
+    assert!(claims(&repo, "first", &repo.dir));
+    for session in ["first", "second"] {
+        let out = try_acquire_in(&repo, "CODEX_THREAD_ID", session, "session-first");
+        assert!(stderr(&out).contains("choose another name"), "{out:?}");
+    }
+    assert!(!claims(&repo, "second", &repo.dir));
 }
 
 #[test]
@@ -218,9 +350,36 @@ fn a_session_can_claim_several_checkouts() {
 }
 
 #[test]
-fn files_outside_a_repository_need_no_claim() {
+fn files_outside_a_checkout_need_no_claim() {
     let repo = TestRepo::new();
     let outside = repo.dir.parent().unwrap().join("not-a-repo").join("a.txt");
     assert!(claims(&repo, "first", &outside));
+    assert!(claims(&repo, "first", &repo.dir.join(".git/info/exclude")));
     assert!(locks(&repo).is_empty());
+}
+
+#[test]
+fn a_repository_that_git_cannot_read_is_an_error() {
+    let repo = TestRepo::new();
+    std::fs::write(repo.dir.join(".git/config"), "[broken").unwrap();
+    let out = claim(&repo, "first", &repo.dir);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+}
+
+#[test]
+fn a_relative_path_is_in_the_chosen_repository() {
+    let (here, there) = (TestRepo::new(), TestRepo::new());
+    let chosen = there.dir.to_str().unwrap();
+    let args = [
+        "--repo",
+        chosen,
+        "claim",
+        "--session",
+        "first",
+        "--path",
+        "a",
+    ];
+    assert!(here.run(&args).status.success());
+    assert!(locks(&here).is_empty());
+    assert_eq!(locks(&there), ["session-first"]);
 }

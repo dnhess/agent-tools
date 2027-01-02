@@ -157,6 +157,28 @@ impl AgentLock {
         self.sessions.iter().any(|id| sessions.contains(id))
     }
 
+    /// The claim after an edit by the first of `sessions`, which the others started.
+    fn renewed(self, sessions: Vec<String>, pid: Option<u32>) -> Self {
+        // It goes to the first session that both edits have in common, so that it doesn't end
+        // with one of the agents which that session started.
+        let shared = |id: &String| sessions.contains(id);
+        let at = self.sessions.iter().position(shared).unwrap_or(0);
+        let old_pid = self.pid.filter(|_| at == 0);
+        let (sessions, pid) = if self.sessions[at] == sessions[0] {
+            // If it was resumed, it has a new process and maybe another parent.
+            let running = || old_pid.filter(|pid| is_pid_alive(*pid));
+            (sessions, pid.or_else(running))
+        } else {
+            (self.sessions[at..].to_vec(), old_pid)
+        };
+        AgentLock {
+            sessions,
+            pid,
+            created_at_unix: now_unix(),
+            ..self
+        }
+    }
+
     fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.task)
     }
@@ -404,11 +426,10 @@ fn is_pid_alive(pid: u32) -> bool {
         Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .output()
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.contains(&format!("\"{pid}\""))
-            })
-            .unwrap_or(false)
+            .ok()
+            .filter(|o| o.status.success())
+            // A sandbox may not let us look. That doesn't mean the process has ended.
+            .is_none_or(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
     }
 }
 
@@ -853,6 +874,10 @@ fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Commands::Claim { session, path, pid } = cli.command {
+        let path = match cli.repo {
+            Some(repo) => repo.join(path),
+            None => path,
+        };
         return match handle_claim(session, &path, pid) {
             Ok(None) => ExitCode::SUCCESS,
             Ok(Some(refusal)) => {
@@ -951,14 +976,15 @@ fn handle_claim(
     pid: Option<u32>,
 ) -> Result<Option<String>, String> {
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let Some(dir) = path.ancestors().find(|dir| dir.is_dir()) else {
+    let real = canonical(&path);
+    let is_gits_own = real.iter().any(|name| name == ".git");
+    if is_gits_own || !real.ancestors().any(|dir| dir.join(".git").exists()) {
         return Ok(None);
-    };
+    }
+    let dir = path.ancestors().find(|dir| dir.is_dir()).unwrap_or(&path);
     // One call to git for both, because this runs before every edit.
     let args = ["rev-parse", "--show-toplevel", "--git-common-dir"];
-    let Ok(found) = run_git(dir, &args) else {
-        return Ok(None);
-    };
+    let found = run_git(dir, &args)?;
     let Some((root, common)) = found.split_once('\n') else {
         return Err(format!("unexpected answer from git: {found}"));
     };
@@ -985,20 +1011,15 @@ fn handle_claim(
         .into_iter()
         .find(|(_, lock)| lock.claimed && here(lock) && lock.belongs_to(&sessions));
     if let Some((file, lock)) = mine {
-        // A resumed session has a new process. An agent it started must not replace that.
-        let resumed = lock.sessions.first() == sessions.first();
-        let renewed = AgentLock {
-            pid: if resumed { pid } else { lock.pid },
-            created_at_unix: now_unix(),
-            ..lock
-        };
-        return write_lock(&file, &renewed).map(|()| None);
+        return write_lock(&file, &lock.renewed(sessions, pid)).map(|()| None);
     }
 
     let (_, active) = reap_stale_locks(&ldir, 24, false)?;
-    if let Some(holder) = active.iter().find(|lock| here(lock)) {
-        // A lock without a session was taken for an agent that is started later.
-        if holder.sessions.is_empty() || holder.belongs_to(&sessions) {
+    // A lock without a session was taken for an agent that is started later. The first
+    // session to edit there gets a claim beside it.
+    let names_session = |lock: &&AgentLock| !lock.sessions.is_empty();
+    if let Some(holder) = active.iter().filter(names_session).find(|lock| here(lock)) {
+        if holder.belongs_to(&sessions) {
             return Ok(None);
         }
         let minutes = now_unix().saturating_sub(holder.created_at_unix) / 60;
@@ -1046,12 +1067,25 @@ fn handle_release_session(root: &Path, session: &str, as_json: bool) -> Result<(
     Ok(())
 }
 
-/// Refuses to let a second task or a second live owner take over an active lock.
-fn check_same_task(lock: &AgentLock, task: &str, pid: Option<u32>) -> Result<(), String> {
+/// Refuses to let a second task, session or live owner take over an active lock.
+fn check_same_task(
+    lock: &AgentLock,
+    task: &str,
+    sessions: &[String],
+    pid: Option<u32>,
+) -> Result<(), String> {
     if lock.name.as_deref().is_some_and(|name| name != task) {
         return Err(format!(
             "task '{task}' has the same short name as active task '{}'; choose another name",
             lock.display_name()
+        ));
+    }
+    let names_sessions = !lock.sessions.is_empty() && !sessions.is_empty();
+    if names_sessions && !lock.belongs_to(sessions) {
+        return Err(format!(
+            "task '{task}' belongs to another agent session; choose another name. Only if the \
+             user says that session is done, run: smart-worktree release --task \"{task}\", and \
+             then acquire it again"
         ));
     }
     // The lock is active, so an owner it names is still running.
@@ -1081,6 +1115,11 @@ fn handle_acquire(
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, false)?;
+    if active.iter().any(|lock| lock.claimed && lock.task == slug) {
+        return Err(format!(
+            "'{task}' is the name of a claim by an agent session; choose another name"
+        ));
+    }
     let sessions = own_sessions();
     // What this session claimed by editing is no reason to send it elsewhere.
     let (claims, active): (Vec<_>, Vec<_>) = active
@@ -1089,7 +1128,7 @@ fn handle_acquire(
     let (own, others): (Vec<_>, Vec<_>) = active.into_iter().partition(|l| l.task == slug);
     let own = own.into_iter().next();
     if let Some(lock) = &own {
-        check_same_task(lock, task, pid)?;
+        check_same_task(lock, task, &sessions, pid)?;
     }
     let worktrees = list_worktrees(root)?;
     let main_root = main_worktree(root, &worktrees)?;
@@ -1138,7 +1177,10 @@ fn handle_acquire(
         None => root.to_path_buf(),
     };
     let target = canonical(&target_path);
-    if let Some(holder) = others.iter().find(|l| canonical(&l.path) == target) {
+    // Whoever took the task's lock before its agent started can still look up the folder.
+    let looks_up = held.is_some() && sessions.is_empty();
+    let in_the_way = |l: &&AgentLock| canonical(&l.path) == target && !(looks_up && l.claimed);
+    if let Some(holder) = others.iter().find(in_the_way) {
         return Err(format!(
             "{} is already in use by task '{}'",
             target_path.display(),
@@ -1172,7 +1214,10 @@ fn handle_acquire(
             path: target_path.to_string_lossy().to_string(),
             pid: pid.or(own.as_ref().and_then(|l| l.pid)),
             created_at_unix: now_unix(),
-            sessions,
+            sessions: match own {
+                Some(lock) if sessions.is_empty() => lock.sessions,
+                _ => sessions,
+            },
             claimed: false,
         },
     )?;
@@ -1247,20 +1292,27 @@ fn handle_release(
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let lock_path = ldir.join(format!("{slug}.json"));
-    let existed = match read_lock(&lock_path) {
-        Ok(None) => false,
+    let mut files = Vec::new();
+    match read_lock(&lock_path) {
+        Ok(None) => {}
         Ok(Some(lock)) => {
             if !force {
                 check_release(&lock, task, pid)?;
             }
-            true
+            // A session that edited under this lock may have a claim beside it.
+            let folder = canonical(&lock.path);
+            let beside = |l: &AgentLock| l.claimed && !lock.claimed && canonical(&l.path) == folder;
+            let locks = read_locks(&ldir).unwrap_or_default();
+            files.extend(locks.into_iter().filter(|(_, l)| beside(l)).map(|(f, _)| f));
+            files.push(lock_path);
         }
         // Without --pid even an unreadable lock can be released.
         Err(e) if pid.is_some() && !force => return Err(e),
-        Err(_) => true,
+        Err(_) => files.push(lock_path),
     };
-    if existed {
-        fs::remove_file(&lock_path).map_err(|e| format!("failed to remove lock: {e}"))?;
+    let existed = !files.is_empty();
+    for file in files {
+        fs::remove_file(&file).map_err(|e| format!("failed to remove lock: {e}"))?;
     }
     if as_json {
         println!(
