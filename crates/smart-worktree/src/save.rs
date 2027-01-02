@@ -13,6 +13,34 @@ pub fn work_out_of_sight(worktree: &Path) -> Result<Option<String>, String> {
     if let Some(reason) = unfinished_operation(Path::new(&record))? {
         return Ok(Some(reason));
     }
+    // A filter can leave out a part of a file, and git then says that nothing changed.
+    let filters = [
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^filter\..*\.(clean|process)$",
+    ];
+    let filters = run_git(worktree, &filters).unwrap_or_default();
+    let names = filters.lines().filter_map(|key| {
+        let (name, _) = key.strip_prefix("filter.")?.rsplit_once('.')?;
+        // Git LFS keeps the whole file.
+        (name != "lfs").then_some(name)
+    });
+    for name in names {
+        let files = format!(":(attr:filter={name})");
+        let args = [
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            &files,
+        ];
+        if let Some(file) = run_git(worktree, &args)?.lines().next() {
+            return Ok(Some(format!(
+                "the git filter '{name}' may leave out a part of {file}"
+            )));
+        }
+    }
     let mut folders = BTreeSet::new();
     let files = run_git(worktree, &["ls-files", "-z", "-v", "--stage"])?;
     // Each one is a flag, a mode, an id and a stage, then a tab and the path.
@@ -20,9 +48,10 @@ pub fn work_out_of_sight(worktree: &Path) -> Result<Option<String>, String> {
         .split_terminator('\0')
         .filter_map(|f| f.split_once('\t'))
     {
-        let is_overlooked = about.starts_with(|flag: char| flag.is_lowercase() || flag == 'S');
-        // Files left out by a sparse checkout have the same flag.
-        if is_overlooked && fs::symlink_metadata(worktree.join(path)).is_ok() {
+        // A sparse checkout leaves out files with the flag S.
+        let is_overlooked = about.starts_with(char::is_lowercase)
+            || (about.starts_with('S') && fs::symlink_metadata(worktree.join(path)).is_ok());
+        if is_overlooked {
             return Ok(Some(format!("git is told to overlook changes in {path}")));
         }
         let is_repository = about.contains(" 160000 ");
@@ -43,10 +72,16 @@ pub fn save(worktree: &Path) -> Result<String, String> {
     let record = PathBuf::from(run_git(worktree, &["rev-parse", "--absolute-git-dir"])?);
     // Work in a copy of the index, so that a failure leaves everything as it was.
     let index = record.join("index.saving");
-    fs::copy(record.join("index"), &index).map_err(|e| format!("failed to copy its index: {e}"))?;
+    let read_index = || fs::read(record.join("index")).map_err(|e| format!("no index: {e}"));
+    let staged = read_index()?;
+    fs::write(&index, &staged).map_err(|e| format!("failed to copy its index: {e}"))?;
     let saved = save_with(worktree, &index);
     let _ = fs::remove_file(&index);
-    saved
+    let name = saved?;
+    if read_index()? != staged {
+        return Err(format!("it changed while it was being saved as {name}"));
+    }
+    Ok(name)
 }
 
 fn save_with(worktree: &Path, index: &Path) -> Result<String, String> {
@@ -67,18 +102,6 @@ fn save_with(worktree: &Path, index: &Path) -> Result<String, String> {
     if git(&["ls-files", "--stage"])?.lines().any(is_repository) {
         return Err("it contains another git repository".to_string());
     }
-    let changed = git(&["diff", "--cached", "--name-only", "-z", "HEAD"])?;
-    let changed: Vec<&str> = changed.split_terminator('\0').collect();
-    for some in changed.chunks(50) {
-        let filters = git(&[&["check-attr", "-z", "filter", "--"], some].concat())?;
-        let filters: Vec<&str> = filters.split_terminator('\0').collect();
-        // Each answer is a path, the attribute and its value. Git LFS keeps the whole file.
-        let known = ["unspecified", "unset", "lfs"];
-        if let Some(other) = filters.chunks(3).find(|f| !known.contains(&f[f.len() - 1])) {
-            return Err(format!("a git filter may leave out some of {}", other[0]));
-        }
-    }
-
     let mut commit = head.clone();
     if staged != committed && staged != all {
         let message = "Staged changes";

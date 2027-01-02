@@ -45,7 +45,10 @@ fn worktree(repo: &TestRepo, name: &str, args: &[&str]) -> PathBuf {
 
 /// What `cleanup` did with a worktree, and why.
 fn cleanup(repo: &TestRepo, path: &Path, args: &[&str]) -> String {
-    let result: Value = repo.json(&[&["cleanup"], args].concat());
+    outcome(&repo.json(&[&["cleanup"], args].concat()), path)
+}
+
+fn outcome(result: &Value, path: &Path) -> String {
     let name = path.file_name().unwrap().to_str().unwrap();
     let mut items = result["items"].as_array().unwrap().iter();
     let item = items.find(|i| i["path"].as_str().unwrap().ends_with(name));
@@ -102,6 +105,9 @@ fn work_merged_on_the_server_counts_as_merged() {
     git(&path, &["push", "-q", "origin", "one:main"]);
     git(&repo.dir, &["fetch", "-q"]);
     // Nothing says yet that the local branch follows that one.
+    assert!(cleanup(&repo, &path, &[]).starts_with("skipped: it is not merged"));
+    // A branch can also follow a local one, which isn't a place to merge into.
+    git(&repo.dir, &["branch", "-q", "-u", "one", "main"]);
     assert!(cleanup(&repo, &path, &[]).starts_with("skipped: it is not merged"));
 
     git(&repo.dir, &["branch", "-q", "-u", "origin/main", "main"]);
@@ -223,6 +229,12 @@ fn work_that_git_does_not_show_stays() {
     let repo = repo();
     fs::create_dir(repo.dir.join("sub")).unwrap();
     commit(&repo.dir, "sub/b.txt", "b\n");
+    git(&repo.dir, &["init", "-q", "inner"]);
+    commit(&repo.dir.join("inner"), "c.txt", "c\n");
+    git(&repo.dir, &["add", "inner"]);
+    fs::write(repo.dir.join(".gitattributes"), "*.data filter=strip\n").unwrap();
+    git(&repo.dir, &["add", ".gitattributes"]);
+    commit(&repo.dir, "b.data", "b\n");
 
     // The merge is unfinished, but leaves no changes.
     let merging = worktree(&repo, "merging", &["-b", "merging"]);
@@ -236,10 +248,25 @@ fn work_that_git_does_not_show_stays() {
 
     let nested = worktree(&repo, "nested", &["--detach"]);
     git(&nested.join("sub"), &["init", "-q"]);
+    // This one is at the commit that the worktree wants.
+    let pinned = worktree(&repo, "pinned", &["--detach"]);
+    let inner = repo.dir.join("inner");
+    git(
+        &pinned.join("inner"),
+        &["clone", "-q", inner.to_str().unwrap(), "."],
+    );
+
+    let filtered = worktree(&repo, "filtered", &["--detach"]);
+    fs::write(filtered.join("b.data"), "7\n").unwrap();
+    let deleted = worktree(&repo, "deleted", &["--detach"]);
+    git(&deleted, &["update-index", "--assume-unchanged", "a.txt"]);
+    fs::remove_file(deleted.join("a.txt")).unwrap();
 
     let mut kept = vec![
         (merging, "it has an unfinished operation (MERGE_HEAD)"),
         (nested, "another git repository is in sub"),
+        (pinned, "another git repository is in inner"),
+        (deleted, "git is told to overlook changes in a.txt"),
     ];
     for (name, flag) in [
         ("assumed", "--assume-unchanged"),
@@ -250,10 +277,21 @@ fn work_that_git_does_not_show_stays() {
         fs::write(path.join("a.txt"), "changed\n").unwrap();
         kept.push((path, "git is told to overlook changes in a.txt"));
     }
-    for (path, reason) in &kept {
+    git(&repo.dir, &["config", "filter.strip.clean", "tr 0-9 b"]);
+    let reason = "the git filter 'strip' may leave out a part of b.data";
+    for args in [&["--save"][..], &[]] {
+        let result = cleanup(&repo, &filtered, args);
+        assert_eq!(result, format!("skipped: {reason}"));
+    }
+    git(&repo.dir, &["config", "--unset", "filter.strip.clean"]);
+
+    for (path, _) in &kept {
         assert_eq!(git(path, &["status", "--porcelain"]), "");
-        for args in [&["--save", "--dry-run"][..], &["--save"], &[]] {
-            assert_eq!(cleanup(&repo, path, args), format!("skipped: {reason}"));
+    }
+    for args in [&["--save", "--dry-run"][..], &["--save"], &[]] {
+        let result = repo.json(&[&["cleanup"], args].concat());
+        for (path, reason) in &kept {
+            assert_eq!(outcome(&result, path), format!("skipped: {reason}"));
         }
     }
     assert_eq!(saved(&repo), "");
@@ -268,17 +306,11 @@ fn work_that_git_does_not_show_stays() {
 #[test]
 fn work_that_a_commit_cannot_hold_stays() {
     let repo = repo();
-    fs::write(repo.dir.join(".gitattributes"), "*.data filter=strip\n").unwrap();
-    git(&repo.dir, &["add", ".gitattributes"]);
     commit(&repo.dir, ".gitignore", "*.env\n");
-    git(&repo.dir, &["config", "filter.strip.clean", "tr -d 0-9"]);
 
     let nested = worktree(&repo, "nested", &["--detach"]);
     git(&nested, &["init", "-q", "inner"]);
     commit(&nested.join("inner"), "b.txt", "b\n");
-
-    let filtered = worktree(&repo, "filtered", &["--detach"]);
-    fs::write(filtered.join("b.data"), "important 123\n").unwrap();
 
     let ignored = worktree(&repo, "ignored", &["--detach"]);
     fs::write(ignored.join("new.txt"), "new\n").unwrap();
@@ -286,10 +318,6 @@ fn work_that_a_commit_cannot_hold_stays() {
 
     for (path, reason) in [
         (&nested, "failed: it contains another git repository"),
-        (
-            &filtered,
-            "failed: a git filter may leave out some of b.data",
-        ),
         (
             &ignored,
             "skipped: removing it would delete files that git ignores",
@@ -306,7 +334,11 @@ fn work_that_a_commit_cannot_hold_stays() {
 
 #[test]
 fn a_worktree_that_changes_while_it_is_saved_stays() {
-    for change in ["echo later > a.txt", "echo later > later.txt"] {
+    for change in [
+        "echo later > a.txt",
+        "echo later > later.txt",
+        "git update-index --add --cacheinfo 100644,$(git rev-parse HEAD:a.txt),b.txt",
+    ] {
         let repo = repo();
         let path = worktree(&repo, "busy", &["--detach"]);
         fs::write(path.join("a.txt"), "before\n").unwrap();
@@ -315,7 +347,9 @@ fn a_worktree_that_changes_while_it_is_saved_stays() {
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         let busy = path.to_str().unwrap().replace('\\', "/");
         let when = "[ \"$1\" = committed ]";
-        let script = format!("#!/bin/sh\n{when} && cd '{busy}' && {change}\nexit 0\n");
+        let script = format!(
+            "#!/bin/sh\nunset GIT_INDEX_FILE GIT_DIR\n{when} && cd '{busy}' && {change}\nexit 0\n"
+        );
         fs::write(&hook, script).unwrap();
         #[cfg(unix)]
         {

@@ -1539,7 +1539,10 @@ fn handle_cleanup(
     // Work merged on a server is often not in the local branch yet.
     let mut bases = vec![base_branch.clone()];
     let upstream = format!("{base_branch}@{{upstream}}");
-    bases.extend(run_git(root, &["rev-parse", "--abbrev-ref", &upstream]));
+    let upstream = run_git(root, &["rev-parse", "--symbolic-full-name", &upstream]);
+    let remote = upstream.as_deref().ok();
+    let remote = remote.and_then(|name| name.strip_prefix("refs/remotes/"));
+    bases.extend(remote.map(str::to_string));
 
     let worktrees = list_worktrees(root)?;
     let wt_base = canonical(main_worktree(root, &worktrees)?.join(worktree_dir));
