@@ -1,3 +1,5 @@
+mod record;
+
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,6 +154,9 @@ struct AgentLock {
     /// Taken by `claim` because the session edited a file, not for a named task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     claimed: bool,
+    /// The file that records this piece of work, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<String>,
 }
 
 impl AgentLock {
@@ -454,9 +459,9 @@ const CLAIM_REFUSED: u8 = 3;
 
 /// The agent sessions this command was run from, by the ids agents give their shells.
 fn own_sessions() -> Vec<String> {
-    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
+    record::SESSION_VARIABLES
         .iter()
-        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|(_, name)| std::env::var(name).ok())
         .filter(|id| !id.is_empty())
         .collect()
 }
@@ -470,6 +475,13 @@ fn is_lock_stale(lock: &AgentLock, now: u64, max_age_secs: u64) -> (Option<bool>
     };
     let expired = max_age_secs > 0 && now.saturating_sub(lock.created_at_unix) > max_age_secs;
     (alive, alive == Some(false) || expired)
+}
+
+/// Deletes a lock, and records how the work under it was left.
+fn remove_lock(file: &Path, lock: &AgentLock, expired: bool) -> Result<(), String> {
+    fs::remove_file(file).map_err(|e| format!("failed to remove lock {}: {e}", file.display()))?;
+    record::end(lock, expired);
+    Ok(())
 }
 
 /// Splits off the stale locks and deletes them, unless this is a dry run.
@@ -491,8 +503,7 @@ fn reap_stale_locks(
             continue;
         }
         if !dry_run {
-            fs::remove_file(&path)
-                .map_err(|e| format!("failed to remove lock {}: {e}", path.display()))?;
+            remove_lock(&path, &lock, true)?;
         }
         reaped.push(lock.task);
     }
@@ -1031,7 +1042,13 @@ fn handle_claim(
             Claim::Refused(reason) => return Ok(Some(reason)),
         }
     }
-    for (file, lock) in claims {
+    for (file, mut lock) in claims {
+        // The first session is the one that edits. It may not be the one that holds the lock.
+        if file.exists() {
+            record::join(&lock, &sessions[..1]);
+        } else {
+            record::start(&mut lock, file.parent().unwrap_or(&file), &sessions[..1]);
+        }
         write_lock(&file, &lock)?;
     }
     Ok(None)
@@ -1105,6 +1122,7 @@ fn claim_checkout(
         created_at_unix: now_unix(),
         sessions: sessions.to_vec(),
         claimed: true,
+        record: None,
     };
     Ok(Claim::Granted(file, lock))
 }
@@ -1116,8 +1134,7 @@ fn handle_release_session(root: &Path, session: &str, as_json: bool) -> Result<(
     for (file, lock) in read_locks(&ldir)? {
         // The first id is the holder's; a session that it started may end earlier.
         if lock.claimed && lock.sessions.first().is_some_and(|id| id == session) {
-            fs::remove_file(&file)
-                .map_err(|e| format!("failed to remove lock {}: {e}", file.display()))?;
+            remove_lock(&file, &lock, false)?;
             released.push(lock.task);
         }
     }
@@ -1267,27 +1284,36 @@ fn handle_acquire(
     }
 
     let lock_path = ldir.join(format!("{slug}.json"));
-    write_lock(
-        &lock_path,
-        &AgentLock {
-            task: slug,
-            name: Some(task.to_string()),
-            mode: mode.to_string(),
-            path: target_path.to_string_lossy().to_string(),
-            pid: pid.or(own.as_ref().and_then(|l| l.pid)),
-            created_at_unix: now_unix(),
-            sessions: match own {
-                Some(lock) if sessions.is_empty() => lock.sessions,
-                _ => sessions,
-            },
-            claimed: false,
+    let here = |lock: &&AgentLock| canonical(&lock.path) == target;
+    let is_new = own.as_ref().filter(here).is_none();
+    if let Some(moved) = own.as_ref().filter(|_| is_new) {
+        record::end(moved, false);
+    }
+    let mut lock = AgentLock {
+        task: slug,
+        name: Some(task.to_string()),
+        mode: mode.to_string(),
+        path: target_path.to_string_lossy().to_string(),
+        pid: pid.or(own.as_ref().and_then(|l| l.pid)),
+        created_at_unix: now_unix(),
+        record: own.as_ref().and_then(|l| l.record.clone()),
+        sessions: match own {
+            Some(lock) if sessions.is_empty() => lock.sessions,
+            _ => sessions,
         },
-    )?;
+        claimed: false,
+    };
+    let workers = lock.sessions.clone();
+    if is_new {
+        record::start(&mut lock, &ldir, &workers);
+    } else {
+        record::join(&lock, &workers);
+    }
+    write_lock(&lock_path, &lock)?;
     // The task's lock takes the place of a claim on the same folder.
     for claim in claims.iter().filter(|l| canonical(&l.path) == target) {
         let file = ldir.join(format!("{}.json", claim.task));
-        fs::remove_file(&file)
-            .map_err(|e| format!("failed to remove lock {}: {e}", file.display()))?;
+        remove_lock(&file, claim, false)?;
     }
 
     let result = AcquireResult {
@@ -1354,9 +1380,8 @@ fn handle_release(
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let lock_path = ldir.join(format!("{slug}.json"));
-    let mut files = Vec::new();
-    match read_lock(&lock_path) {
-        Ok(None) => {}
+    let existed = match read_lock(&lock_path) {
+        Ok(None) => false,
         Ok(Some(lock)) => {
             if !force {
                 check_release(&lock, task, pid)?;
@@ -1364,18 +1389,21 @@ fn handle_release(
             // A session that edited under this lock may have a claim beside it.
             let folder = canonical(&lock.path);
             let beside = |l: &AgentLock| l.claimed && !lock.claimed && canonical(&l.path) == folder;
-            let locks = read_locks(&ldir).unwrap_or_default();
-            files.extend(locks.into_iter().filter(|(_, l)| beside(l)).map(|(f, _)| f));
-            files.push(lock_path);
+            for (file, claim) in read_locks(&ldir).unwrap_or_default() {
+                if beside(&claim) {
+                    remove_lock(&file, &claim, false)?;
+                }
+            }
+            remove_lock(&lock_path, &lock, false)?;
+            true
         }
         // Without --pid even an unreadable lock can be released.
         Err(e) if pid.is_some() && !force => return Err(e),
-        Err(_) => files.push(lock_path),
+        Err(_) => {
+            fs::remove_file(&lock_path).map_err(|e| format!("failed to remove lock: {e}"))?;
+            true
+        }
     };
-    let existed = !files.is_empty();
-    for file in files {
-        fs::remove_file(&file).map_err(|e| format!("failed to remove lock: {e}"))?;
-    }
     if as_json {
         println!(
             "{}",
@@ -1708,6 +1736,7 @@ mod tests {
             created_at_unix: now_unix(),
             sessions: Vec::new(),
             claimed: false,
+            record: None,
         };
         let (alive, stale) = is_lock_stale(&dead, now_unix(), 3600);
         assert_eq!(alive, Some(false));
@@ -1722,6 +1751,7 @@ mod tests {
             created_at_unix: 100,
             sessions: Vec::new(),
             claimed: false,
+            record: None,
         };
         let (alive2, stale2) = is_lock_stale(&expired, now_unix(), 3600);
         assert_eq!(alive2, Some(true));
