@@ -86,6 +86,25 @@ fn the_first_session_to_edit_keeps_the_checkout_until_it_ends() {
 }
 
 #[test]
+fn a_session_that_cannot_be_ended_says_so() {
+    let repo = TestRepo::new();
+    let end = |cwd: &Path| {
+        let end = json!({"hook_event_name": "SessionEnd", "session_id": "first", "cwd": cwd});
+        send(hook(), &end.to_string())
+    };
+    // Most sessions outside a repository have nothing to release.
+    let outside = end(&std::env::temp_dir());
+    assert_eq!(outside.status.code(), ALLOWED, "{outside:?}");
+    assert!(outside.stderr.is_empty(), "{outside:?}");
+
+    std::fs::create_dir_all(repo.lock_dir()).unwrap();
+    std::fs::write(repo.lock_file("broken"), "{").unwrap();
+    let broken = end(&repo.dir);
+    assert_eq!(broken.status.code(), NOT_CHECKED);
+    assert!(stderr(&broken).contains("unreadable lock"), "{broken:?}");
+}
+
+#[test]
 fn a_patch_is_checked_in_every_checkout_it_touches() {
     let repo = TestRepo::new();
     let other = repo.dir.join("other");

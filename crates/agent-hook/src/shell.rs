@@ -1,8 +1,11 @@
 //! Finds the commands in a line of shell, well enough to recognise a few by name.
 //!
-//! This is a guardrail and not a sandbox: a command hidden in a script, a variable or
-//! `bash -c "..."` is not seen. Text that only mentions a command must not be taken for one,
-//! so quotes, comments and here-documents are followed closely.
+//! This is a guardrail and not a sandbox: a command hidden in a script, a variable, a quoted
+//! `"$(...)"` or `bash -c "..."` is not seen. Text that only mentions a command must not be
+//! taken for one, so quotes, comments and here-documents are followed closely.
+//!
+//! An agent's tool doesn't always say which shell it uses, so this reads Bash and PowerShell
+//! alike.
 
 /// Splits shell text into simple commands, each a list of words without their quotes.
 pub fn commands(text: &str) -> Vec<Vec<String>> {
@@ -39,6 +42,11 @@ impl Parser<'_> {
                 '"' => self.quoted('"'),
                 '\\' => self.escaped(),
                 '#' if !started => self.skip_line(),
+                // PowerShell's comments and line breaks. Bash has no space before a closing `.
+                '<' if self.rest.starts_with('#') => {
+                    self.rest = self.rest.split_once("#>").map_or("", |(_, rest)| rest);
+                }
+                '`' if !started && self.rest.starts_with(['\r', '\n']) => self.escaped(),
                 '<' if self.rest.starts_with("<<") => self.rest = &self.rest[2..],
                 '<' if self.rest.starts_with('<') => self.here_document(),
                 '\n' => {
@@ -69,7 +77,10 @@ impl Parser<'_> {
         let mut chars = self.rest.char_indices();
         while let Some((at, c)) = chars.next() {
             match c {
-                '\\' if quote == '"' => word.extend(chars.next().map(|(_, c)| c)),
+                // Before anything else it is just a character, as in "C:\git\git.exe".
+                '\\' if quote == '"' && self.rest[at + 1..].starts_with(['"', '\\', '$', '`']) => {
+                    word.extend(chars.next().map(|(_, c)| c));
+                }
                 c if c == quote => {
                     self.rest = &self.rest[at + 1..];
                     return;
@@ -147,9 +158,9 @@ impl Parser<'_> {
 }
 
 /// Words that run the command after them.
-const WRAPPERS: [&str; 15] = [
-    "!", "{", "command", "do", "elif", "else", "env", "exec", "if", "nohup", "rtk", "sudo", "then",
-    "time", "timeout",
+const WRAPPERS: [&str; 16] = [
+    "!", "{", "command", "do", "elif", "else", "env", "exec", "if", "nohup", "proxy", "rtk",
+    "sudo", "then", "time", "timeout",
 ];
 
 /// The program a simple command runs and its arguments, without variables and wrappers.
@@ -206,6 +217,10 @@ mod tests {
             ("echo `git log`", &["echo", "git|log"]),
             ("git \\\n  log \\\r\n -1", &["git|log|-1"]),
             ("a 'b c'd \"e \\\" f\" \\;", &["a|b cd|e \" f|;"]),
+            (r#""C:\a b\x" "\\ \$a \`""#, &[r"C:\a b\x|\ $a `"]),
+            ("git `\n  log `\r\n -1", &["git|log|-1"]),
+            ("x=`git log`\ngit status", &["x=", "git|log", "git|status"]),
+            ("a <# git x\n#> b <# c", &["a|b"]),
             ("a '' b", &["a||b"]),
             ("a # git log\nb#c", &["a", "b#c"]),
             ("echo é 'ü", &["echo|é|ü"]),

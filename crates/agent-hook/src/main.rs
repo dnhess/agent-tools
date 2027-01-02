@@ -154,12 +154,25 @@ fn claim(session: &str, cwd: &Path, files: &[String]) -> Result<Option<String>, 
 }
 
 fn end_session(session: &str, cwd: &Path) -> Result<(), String> {
-    Command::new("smart-worktree")
+    let out = Command::new("smart-worktree")
         .args(["release", "--session", session])
         .current_dir(cwd)
         .output()
-        .map(|_| ())
-        .map_err(|e| format!("failed to run smart-worktree: {e}"))
+        .map_err(|e| format!("failed to run smart-worktree: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() || said.contains("not a git repository") {
+        return Ok(());
+    }
+    Err(format!("smart-worktree release failed: {}", said.trim()))
+}
+
+/// Whether a command sets AGENT_HOOK to off, for itself or for the ones after it.
+fn turns_off(words: &[String]) -> bool {
+    let before_program = |word: &&String| word.contains('=') || *word == "export" || *word == "env";
+    let mut settings = words.iter().take_while(before_program);
+    // PowerShell allows spaces around the `=`.
+    settings.any(|word| word == "AGENT_HOOK=off")
+        || words.concat().eq_ignore_ascii_case("$env:AGENT_HOOK=off")
 }
 
 /// Refuses shell commands that have a safer replacement.
@@ -170,10 +183,7 @@ fn check_command(event: &Value, cwd: &Path) -> Option<String> {
         return None;
     }
     for words in shell::commands(command) {
-        if words
-            .iter()
-            .any(|word| word == "AGENT_HOOK=off" || word.starts_with("$env:AGENT_HOOK"))
-        {
+        if turns_off(&words) {
             return None;
         }
         let Some((program, args)) = shell::program(&words) else {
@@ -181,7 +191,9 @@ fn check_command(event: &Value, cwd: &Path) -> Option<String> {
         };
         let options = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
         let args = shell::subcommand(args, &options);
-        if program == "git" && args.starts_with(&["worktree".to_string(), "add".to_string()]) {
+        let asks_for_help = args.iter().any(|arg| arg == "-h" || arg == "--help");
+        let adds = args.starts_with(&["worktree".to_string(), "add".to_string()]);
+        if program == "git" && adds && !asks_for_help {
             let off = match text(event, "tool_name") {
                 "PowerShell" => "$env:AGENT_HOOK='off'; git worktree add ...",
                 _ => "AGENT_HOOK=off git worktree add ...",
@@ -220,6 +232,9 @@ mod tests {
             "git worktree add ../x",
             "cd /repo && git -C . worktree add --detach ../x HEAD",
             "GIT_TRACE=1 rtk git --no-pager -c a=b worktree add x",
+            "rtk proxy git worktree add x",
+            "echo AGENT_HOOK=off; git worktree add x",
+            "$env:AGENT_HOOK = 'on'; git worktree add x",
             "x=$(git worktree add y)",
             "if true; then git worktree add x; fi",
             "cat <<EOF\ntext\nEOF\ngit worktree add x",
@@ -227,7 +242,13 @@ mod tests {
         ] {
             assert!(refuses("Bash", command), "{command}");
         }
-        assert!(refuses("PowerShell", "& 'C:\\git\\git.exe' worktree add x"));
+        for command in [
+            "& 'C:\\git\\git.exe' worktree add x",
+            "& \"C:\\Program Files\\git.exe\" worktree add x",
+            "git worktree `\r\n  add x",
+        ] {
+            assert!(refuses("PowerShell", command), "{command}");
+        }
         assert!(refuses("run_terminal_command", "git worktree add x"));
     }
 
@@ -244,7 +265,13 @@ mod tests {
             "# git worktree add x\nls",
             "AGENT_HOOK=off git worktree add x",
             "export AGENT_HOOK=off; git worktree add x",
+            "A=1 AGENT_HOOK=off git worktree add x",
+            "env AGENT_HOOK=off git worktree add x",
             "$env:AGENT_HOOK = 'off'; git worktree add x",
+            "$env:agent_hook='off'; git worktree add x",
+            "git worktree add -h",
+            "git worktree add --help",
+            "<#\ngit worktree add x\n#>\nls",
             "smart-worktree acquire --task x",
             "",
         ] {

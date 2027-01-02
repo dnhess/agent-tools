@@ -53,7 +53,7 @@ It needs `smart-worktree` on the `PATH`. For Claude Code, add this to `hooks` in
 
 Grok reads that file too, in folders you've trusted. For Codex, put the same two entries under `hooks` in `~/.codex/hooks.json`, with the matcher `Bash|apply_patch`, and approve them with `/hooks`.
 
-This is a guardrail, not a lock. A command inside a script isn't seen, and neither are files changed from the shell. If the hook itself fails, the agent carries on and the error is shown. Set `AGENT_HOOK=off` to turn it off.
+This is a guardrail, not a lock. A command inside a script isn't seen, and neither are files changed from the shell. If the hook itself fails, the agent carries on and the error is shown. Ending a session frees what it claimed in the repository it's in; its claims elsewhere end with its process, or after 30 minutes without an edit. Set `AGENT_HOOK=off` to turn the hook off.
 
 ### 3. `acp-router`
 Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch (the agent runs in the chosen folder, and sessions inside your checkout move to the same subfolder there) and automatic Graphiti MCP injection into `session/new`.
