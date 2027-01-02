@@ -421,6 +421,54 @@ fn unsaved_commit(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, Str
     }))
 }
 
+/// Whether a worktree has uncommitted changes, and which files in it git ignores.
+fn local_files(path: &Path) -> Result<(bool, Vec<String>), String> {
+    // Untracked files are asked for by name, because git's settings can hide them.
+    let args = "status --porcelain -z --untracked-files=normal --ignored=matching";
+    let out = run_git(path, &args.split(' ').collect::<Vec<_>>())?;
+    let (ignored, changed): (Vec<&str>, Vec<&str>) = out
+        .split_terminator('\0')
+        .partition(|entry| entry.starts_with("!! "));
+    let ignored = ignored.iter().map(|entry| entry[3..].to_string());
+    Ok((!changed.is_empty(), ignored.collect()))
+}
+
+/// Whether an ignored entry is a folder that tools fill and can fill again.
+fn is_rebuildable(worktree: &Path, entry: &str) -> bool {
+    // Git ends folders with a slash.
+    let Some(folder) = entry.strip_suffix('/') else {
+        return false;
+    };
+    let folder = worktree.join(folder);
+    // Cargo, pytest, uv and others mark their folders this way: https://bford.info/cachedir/
+    let tag = fs::read(folder.join("CACHEDIR.TAG")).unwrap_or_default();
+    tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")
+        || folder
+            .file_name()
+            .is_some_and(|name| name == "node_modules" || name == "__pycache__")
+}
+
+/// Says which ignored files would be lost with the worktree. Git deletes them without asking.
+fn ignored_files_lost(path: &Path, ignored: &[String]) -> Option<String> {
+    let lost: Vec<&str> = ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| !is_rebuildable(path, entry))
+        .collect();
+    let (shown, more) = lost.split_at(lost.len().min(3));
+    let more = match more.len() {
+        0 if shown.is_empty() => return None,
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
+    Some(format!(
+        "removing it would delete files that git ignores: {}{more}; copy what you need, \
+         then run: git worktree remove \"{}\"",
+        shown.join(", "),
+        path.display()
+    ))
+}
+
 /// The folder where git keeps its record of a worktree: index, HEAD and so on.
 fn worktree_record(root: &Path, wt: &WorktreeEntry) -> Result<PathBuf, String> {
     let wanted = canonical(wt.path.join(".git"));
@@ -973,9 +1021,7 @@ fn handle_cleanup(
             });
             continue;
         }
-        let dirty = run_git(&wt.path, &["status", "--porcelain"])
-            .map(|s| !s.is_empty())
-            .unwrap_or(true);
+        let (dirty, ignored) = local_files(&wt.path).unwrap_or((true, Vec::new()));
         if dirty {
             items.push(CleanupItem {
                 path: wt.path.to_string_lossy().to_string(),
@@ -1008,10 +1054,10 @@ fn handle_cleanup(
             None => unsaved_commit(root, wt)
                 .unwrap_or_else(|e| Some(format!("could not check its commit: {e}"))),
         };
-        if let Some(reason) = unsaved {
+        if let Some(reason) = unsaved.or_else(|| ignored_files_lost(&wt.path, &ignored)) {
             items.push(CleanupItem {
                 path: wt_str,
-                branch: None,
+                branch: wt.branch.clone(),
                 action: "skipped".to_string(),
                 reason,
             });
