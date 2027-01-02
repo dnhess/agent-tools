@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const REQUIRED: [&str; 4] = ["chezmoi", "opencode", "smart-worktree", "acp-router"];
-const OPTIONAL: [&str; 10] = [
+const OPTIONAL: [&str; 11] = [
     "herdr",
     "claude",
     "codex",
@@ -23,9 +23,13 @@ const OPTIONAL: [&str; 10] = [
     "rtk",
     "agent-mem",
     "agent-overnight",
+    "agent-hook",
     "tailscale",
     "gh",
 ];
+
+/// The tools of this workspace are released together.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct Sandbox(PathBuf);
 
@@ -49,7 +53,10 @@ impl Sandbox {
     fn healthy() -> Self {
         let sandbox = Self::empty();
         for tool in REQUIRED {
-            sandbox.on(&format!("{tool} --version"), &format!("echo {tool} 1.0"));
+            sandbox.on(
+                &format!("{tool} --version"),
+                &format!("echo {tool} {VERSION}"),
+            );
         }
         sandbox
     }
@@ -234,7 +241,7 @@ fn fake_graphiti(status: &'static str, body: &'static str) -> String {
 fn missing_optional_tools_only_warn() {
     let report = Sandbox::healthy().report(&[]);
     for tool in REQUIRED {
-        let version = format!("{tool} 1.0");
+        let version = format!("{tool} {VERSION}");
         assert_eq!(report.check(&format!("tool:{tool}")), ("OK", &*version));
     }
     for tool in OPTIONAL {
@@ -242,6 +249,55 @@ fn missing_optional_tools_only_warn() {
     }
     assert_eq!(report.json["ok"], true);
     assert_eq!(report.exit_code, Some(0));
+}
+
+#[test]
+fn a_tool_from_another_release_warns() {
+    let sandbox = Sandbox::healthy();
+    sandbox.on("smart-worktree --version", "echo smart-worktree 0.0.1");
+    sandbox.on("agent-hook --version", "echo agent-hook 0.0.1");
+    // Only the tools of this workspace share its version.
+    sandbox.on("codex --version", "echo codex 0.0.1");
+    let report = sandbox.report(&[]);
+    for tool in ["smart-worktree", "agent-hook"] {
+        let detail = format!("{tool} 0.0.1, but agent-doctor is {VERSION} — reinstall agent-tools");
+        let found = report.check(&format!("tool:{tool}"));
+        assert_eq!(found, ("WARN", &*detail));
+    }
+    assert_eq!(report.check("tool:codex"), ("OK", "codex 0.0.1"));
+    assert_eq!(report.json["ok"], true);
+}
+
+#[test]
+fn checks_run_side_by_side_and_are_listed_in_order() {
+    let sandbox = Sandbox::healthy();
+    // Each of a pair only answers once the other has started.
+    let pairs = [
+        ("claude --version", "codex --version"),
+        ("tailscale status --json", "chezmoi status"),
+    ];
+    for (one, other) in pairs {
+        for (call, awaited) in [(one, other), (other, one)] {
+            let file = |call: &str| sandbox.0.join(format!("started {call}"));
+            let (mine, theirs) = (file(call), file(awaited));
+            sandbox.on(
+                call,
+                &format!(
+                    ": > '{}'; while [ ! -e '{}' ]; do :; done",
+                    mine.display(),
+                    theirs.display()
+                ),
+            );
+        }
+    }
+    let report = sandbox.report(&[]);
+    let checks = report.json["checks"].as_array().unwrap();
+    let names: Vec<_> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names[..2], ["tool:chezmoi", "tool:opencode"]);
+    let at = |name| names.iter().position(|n| *n == name).unwrap();
+    assert!(at("tool:gh") < at("tailscale"), "{names:?}");
+    assert!(at("tailscale") < at("graphiti"), "{names:?}");
+    assert!(at("graphiti") < at("chezmoi"), "{names:?}");
 }
 
 #[test]
