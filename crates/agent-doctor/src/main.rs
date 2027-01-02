@@ -3,7 +3,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -51,6 +52,23 @@ fn run_cmd(prog: &str, args: &[&str]) -> Option<(bool, String)> {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let combined = if stdout.is_empty() { stderr } else { stdout };
     Some((out.status.success(), combined))
+}
+
+/// The output of a command that succeeds. One that waits for the network is stopped after
+/// about four seconds.
+fn output_soon(command: &mut Command) -> Option<String> {
+    let quiet = command.stdin(Stdio::null()).stderr(Stdio::null());
+    let mut child = quiet.stdout(Stdio::piped()).spawn().ok()?;
+    for _ in 0..160 {
+        if let Some(status) = child.try_wait().ok()? {
+            let out = child.wait_with_output().ok().filter(|_| status.success())?;
+            return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn run_cmd_variants(variants: &[&str], args: &[&str]) -> Option<(bool, String)> {
@@ -105,7 +123,7 @@ fn check_tools(checks: &mut Vec<CheckItem>) {
         ("claude", &["claude"], false),
         ("codex", &["codex"], false),
         ("gemini", &["gemini.cmd", "gemini"], false),
-        ("grok", &["grok"], false),
+        ("grok", &["grok.cmd", "grok"], false),
         ("rtk", &["rtk"], false),
         ("smart-worktree", &["smart-worktree"], true),
         ("acp-router", &["acp-router"], true),
@@ -239,13 +257,21 @@ fn chezmoi_upstream_warning() -> Option<String> {
             }
         }
     }
-    let remote_head = Command::new("git")
-        .args(["-C", &src_dir, "ls-remote", "origin", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    // The branch it follows, which may not be the default one of its origin.
+    let branch = run_cmd("git", &["-C", &src_dir, "symbolic-ref", "HEAD"]);
+    let upstream = branch.and_then(|(_, branch)| {
+        let format = "--format=%(upstream:remotename) %(upstream:remoteref)";
+        run_cmd("git", &["-C", &src_dir, "for-each-ref", format, &branch])
+    });
+    let upstream = upstream
+        .as_ref()
+        .and_then(|(_, names)| names.split_once(' '));
+    let (remote, name) = upstream.unwrap_or(("origin", "HEAD"));
+    let remote_head = output_soon(
+        Command::new("git")
+            .args(["-C", &src_dir, "ls-remote", remote, name])
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    );
     if let (Some((true, local)), Some(remote_out)) = (
         run_cmd("git", &["-C", &src_dir, "rev-parse", "HEAD"]),
         remote_head,

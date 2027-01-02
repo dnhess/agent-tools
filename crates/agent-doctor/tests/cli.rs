@@ -614,6 +614,43 @@ fn chezmoi_detects_when_source_repo_is_behind_origin_or_upstream() {
 }
 
 #[test]
+fn chezmoi_is_compared_with_the_branch_it_follows() {
+    let sandbox = Sandbox::healthy();
+    let origin = sandbox.git_repo(None, None);
+    let name = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+    let commit = || {
+        let commit = ["commit", "--quiet", "--allow-empty", "-m", "more"];
+        sandbox.git(&[&name[..], &commit].concat());
+    };
+    commit();
+    sandbox.git(&["switch", "--quiet", "-c", "team"]);
+    let src = sandbox.0.join("source");
+    let (from, to) = (origin.to_str().unwrap(), src.to_str().unwrap());
+    sandbox.git(&["clone", "--quiet", "--origin", "work", from, to]);
+    sandbox.on("chezmoi status", "exit 0");
+    sandbox.on("chezmoi source-path", &format!("echo '{to}'"));
+    let clean = ("OK", "clean (0 drifted files)");
+
+    // The origin's default branch moves on, but not the one that is followed here.
+    sandbox.git(&["switch", "--quiet", "-c", "other"]);
+    commit();
+    assert_eq!(sandbox.report(&[]).check("chezmoi"), clean);
+
+    sandbox.git(&["branch", "--force", "team", "other"]);
+    sandbox.git(&["switch", "--quiet", "--detach", "HEAD~1"]);
+    assert_eq!(sandbox.report(&[]).check("chezmoi").0, "WARN");
+
+    // An origin that never answers doesn't hold up the other checks for long.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("git://{}/source", silent.local_addr().unwrap());
+    sandbox.git_in(&src, &["remote", "set-url", "work", &url]);
+    let start = Instant::now();
+    assert_eq!(sandbox.report(&[]).check("chezmoi"), clean);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(silent.accept().is_ok());
+}
+
+#[test]
 fn agent_rules_warns_when_global_files_are_missing() {
     let sandbox = Sandbox::healthy();
     let report = sandbox.report(&[]);
