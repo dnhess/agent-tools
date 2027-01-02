@@ -4,6 +4,7 @@ members = [
     "crates/acp-router",
     "crates/agent-mem",
     "crates/agent-doctor",
+    "crates/agent-hook",
     "crates/agent-overnight",
 ]
 resolver = "2"

@@ -1,0 +1,10 @@
+[package]
+name = "agent-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hook for coding agents that keeps each session in a checkout of its own"
+
+[dependencies]
+serde_json = "1.0"
