@@ -1,4 +1,5 @@
 mod record;
+mod save;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,11 @@ enum Commands {
         /// so are worktrees whose commit is on no branch, tag or remote
         #[arg(long)]
         all: bool,
+
+        /// Also remove worktrees with work that is only there, after saving it in a commit under
+        /// refs/agent-saved/
+        #[arg(long)]
+        save: bool,
 
         /// Auto-reap locks older than this many hours (or whose owner PID is dead)
         #[arg(long, default_value_t = 24)]
@@ -319,14 +325,17 @@ fn sanitize_slug(raw: &str) -> String {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(cwd)
+    output_of(Command::new("git").args(args).current_dir(cwd))
+}
+
+fn output_of(git: &mut Command) -> Result<String, String> {
+    let output = git
         .output()
         .map_err(|e| format!("failed to execute git: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let args: Vec<_> = git.get_args().map(OsStr::to_string_lossy).collect();
         return Err(format!("git {} failed: {stderr}", args.join(" ")));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -534,6 +543,26 @@ fn detect_base_branch(root: &Path, explicit: Option<&str>) -> String {
     "HEAD".to_string()
 }
 
+/// The first of these branches that has the commit, or all of its changes.
+fn merged_into<'a>(root: &Path, commit: &str, bases: &'a [String]) -> Option<&'a String> {
+    bases.iter().find(|base| {
+        let is_ancestor = ["merge-base", "--is-ancestor", commit, base];
+        run_git(root, &is_ancestor).is_ok() || is_squashed(root, commit, base).unwrap_or(false)
+    })
+}
+
+/// Whether one commit of this branch makes all the changes up to `commit`, as a squash merge does.
+fn is_squashed(root: &Path, commit: &str, base: &str) -> Result<bool, String> {
+    let fork = run_git(root, &["merge-base", base, commit])?;
+    let tree = format!("{commit}^{{tree}}");
+    let name = ["-c", "user.name=smart-worktree"];
+    let email = ["-c", "user.email=smart-worktree"];
+    let squash = ["commit-tree", &tree, "-p", &fork, "-m", "squashed"];
+    let squashed = run_git(root, &[&name[..], &email, &squash].concat())?;
+    // Git marks a commit with a minus if the branch has one that makes the same changes.
+    Ok(run_git(root, &["cherry", base, &squashed])?.starts_with('-'))
+}
+
 #[derive(Debug)]
 struct WorktreeEntry {
     path: PathBuf,
@@ -672,9 +701,8 @@ fn worktree_record(root: &Path, wt: &WorktreeEntry) -> Result<PathBuf, String> {
         .ok_or_else(|| "its record was not found".to_string())
 }
 
-/// Says why git's record of a missing worktree must stay, or `None` if it holds no work.
-fn work_in_record(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, String> {
-    let record = worktree_record(root, wt)?;
+/// Names the merge, rebase or the like that isn't finished yet in a worktree with this record.
+fn unfinished_operation(record: &Path) -> Result<Option<String>, String> {
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -691,6 +719,15 @@ fn work_in_record(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, Str
         {
             return Ok(Some(format!("it has an unfinished operation ({marker})")));
         }
+    }
+    Ok(None)
+}
+
+/// Says why git's record of a missing worktree must stay, or `None` if it holds no work.
+fn work_in_record(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, String> {
+    let record = worktree_record(root, wt)?;
+    if let Some(reason) = unfinished_operation(&record)? {
+        return Ok(Some(reason));
     }
     let git_dir = format!("--git-dir={}", record.display());
     let staged = ["diff-index", "--cached", "--name-only", "HEAD"];
@@ -968,13 +1005,14 @@ fn main() -> ExitCode {
             base,
             dry_run,
             all,
+            save,
             stale_hours,
         } => handle_cleanup(
             &root,
             &worktree_dir,
             base.as_deref(),
             dry_run,
-            all,
+            (all, save),
             stale_hours,
             cli.json,
         ),
@@ -1483,7 +1521,7 @@ fn handle_cleanup(
     worktree_dir: &str,
     base: Option<&str>,
     dry_run: bool,
-    all: bool,
+    (all, save): (bool, bool),
     stale_hours: u64,
     as_json: bool,
 ) -> Result<(), String> {
@@ -1498,16 +1536,12 @@ fn handle_cleanup(
     let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, dry_run)?;
     let base_branch = detect_base_branch(root, base);
 
-    let merged_out = run_git(root, &["branch", "--merged", &base_branch]).unwrap_or_default();
-    let merged_branches: Vec<String> = merged_out
-        .lines()
-        .map(|l| {
-            l.trim()
-                .trim_start_matches("* ")
-                .trim_start_matches("+ ")
-                .to_string()
-        })
-        .collect();
+    // Work merged on a server is often not in the local branch yet.
+    let mut bases = vec![base_branch.clone()];
+    if base.is_none() {
+        let upstream = format!("{base_branch}@{{upstream}}");
+        bases.extend(run_git(root, &["rev-parse", "--abbrev-ref", &upstream]));
+    }
 
     let worktrees = list_worktrees(root)?;
     let wt_base = canonical(main_worktree(root, &worktrees)?.join(worktree_dir));
@@ -1542,29 +1576,34 @@ fn handle_cleanup(
             });
             continue;
         }
-        let (dirty, ignored) = local_files(&wt.path).unwrap_or((true, Vec::new()));
-        if dirty {
+        let files = local_files(&wt.path);
+        let (dirty, ignored) = match files {
+            Ok((dirty, ignored)) if !dirty || save => (dirty, ignored),
+            _ => {
+                items.push(CleanupItem {
+                    path: wt.path.to_string_lossy().to_string(),
+                    branch: wt.branch.clone(),
+                    action: "skipped".to_string(),
+                    reason: files.map_or_else(
+                        |e| format!("could not check it: {e}"),
+                        |_| {
+                            "worktree has uncommitted changes (use --save to keep them in a commit)"
+                                .to_string()
+                        },
+                    ),
+                });
+                continue;
+            }
+        };
+
+        let head = wt.head.as_deref().unwrap_or_default();
+        let merged = merged_into(root, head, &bases);
+        if merged.is_none() && !all {
             items.push(CleanupItem {
                 path: wt.path.to_string_lossy().to_string(),
                 branch: wt.branch.clone(),
                 action: "skipped".to_string(),
-                reason: "worktree has uncommitted changes".to_string(),
-            });
-            continue;
-        }
-
-        let is_merged = wt
-            .branch
-            .as_deref()
-            .map(|b| merged_branches.iter().any(|m| m == b))
-            .unwrap_or(false);
-
-        if !is_merged && !all {
-            items.push(CleanupItem {
-                path: wt.path.to_string_lossy().to_string(),
-                branch: wt.branch.clone(),
-                action: "skipped".to_string(),
-                reason: format!("branch is not merged into {base_branch} (use --all to remove)"),
+                reason: format!("it is not merged into {base_branch} (use --all to remove)"),
             });
             continue;
         }
@@ -1575,6 +1614,8 @@ fn handle_cleanup(
             None => unsaved_commit(root, wt)
                 .unwrap_or_else(|e| Some(format!("could not check its commit: {e}"))),
         };
+        let needs_saving = save && (dirty || unsaved.is_some());
+        let unsaved = unsaved.filter(|_| !save);
         if let Some(reason) = unsaved.or_else(|| ignored_files_lost(&wt.path, &ignored)) {
             items.push(CleanupItem {
                 path: wt_str,
@@ -1584,8 +1625,25 @@ fn handle_cleanup(
             });
             continue;
         }
+        let mut saved = String::new();
+        if needs_saving && dry_run {
+            saved = "; its work would be saved in a commit first".to_string();
+        }
         if !dry_run {
-            if let Err(reason) = run_git(root, &["worktree", "remove", &wt_str]) {
+            let save = || match needs_saving {
+                true => save::save(&wt.path).map(Some),
+                false => Ok(None),
+            };
+            let force: &[&str] = if dirty { &["--force"] } else { &[] };
+            let remove = [&["worktree", "remove"], force, &[wt_str.as_str()]].concat();
+            let removed = save().and_then(|name| run_git(root, &remove).map(|_| name));
+            if let Ok(Some(name)) = &removed {
+                saved = format!(
+                    "; its work is saved, and comes back with: git worktree add --detach \
+                     \"{wt_str}\" {name}"
+                );
+            }
+            if let Err(reason) = removed {
                 items.push(CleanupItem {
                     path: wt_str,
                     branch: wt.branch.clone(),
@@ -1595,7 +1653,7 @@ fn handle_cleanup(
                 continue;
             }
             if let Some(b) = wt.branch.as_deref().filter(|b| b.starts_with("agent/")) {
-                if is_merged {
+                if merged.is_some() {
                     let _ = run_git(root, &["branch", "-d", b]);
                 }
             }
@@ -1605,12 +1663,12 @@ fn handle_cleanup(
             path: wt_str,
             branch: wt.branch.clone(),
             action: if dry_run { "would-remove" } else { "removed" }.to_string(),
-            reason: if is_merged {
-                format!("merged into {base_branch}")
+            reason: if let Some(base) = merged {
+                format!("merged into {base}{saved}")
             } else if let Some(b) = &wt.branch {
-                format!("clean worktree removed via --all; unmerged branch '{b}' kept")
+                format!("removed via --all; unmerged branch '{b}' kept{saved}")
             } else {
-                "clean worktree removed via --all".to_string()
+                format!("removed via --all{saved}")
             },
         });
     }

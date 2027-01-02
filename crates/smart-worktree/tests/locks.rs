@@ -1486,7 +1486,10 @@ fn cleanup_sees_untracked_files_that_git_is_told_to_hide() {
 
     for args in [&["cleanup"][..], &["cleanup", "--all"]] {
         let result = action(&repo.json(args), &path);
-        assert_eq!(result, "skipped: worktree has uncommitted changes");
+        assert_eq!(
+            result,
+            "skipped: worktree has uncommitted changes (use --save to keep them in a commit)"
+        );
     }
     assert!(path.join("new.txt").exists());
 }
