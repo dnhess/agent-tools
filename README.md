@@ -109,5 +109,5 @@ Run one part with `scripts/check.sh lint`, `test` or `mutants`. `scripts/check.s
 ```sh
 cargo test --workspace
 cargo build --release --workspace
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
