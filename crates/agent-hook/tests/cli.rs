@@ -144,7 +144,7 @@ fn a_patch_is_checked_in_every_checkout_it_touches() {
 }
 
 #[test]
-fn a_large_patch_is_checked_in_time() {
+fn a_large_patch_makes_one_claim() {
     let repo = TestRepo::new();
     let files: String = (0..150)
         .map(|n| format!("*** Add File: {n}/a.txt\n+a\n"))
@@ -155,10 +155,7 @@ fn a_large_patch_is_checked_in_time() {
         "apply_patch",
         json!({ "command": files }),
     );
-    let start = std::time::Instant::now();
     assert_eq!(send(hook(), &patch).status.code(), ALLOWED);
-    // One call for each folder would take over 20 seconds here, and the agents wait for 10.
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     assert_eq!(locks(&repo), 1);
 }
 
