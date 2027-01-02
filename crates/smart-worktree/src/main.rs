@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,7 +158,9 @@ impl Start {
         if let Some(name) = &self.branch {
             self.branch = Some(run_git(root, &["check-ref-format", "--branch", name])?);
         }
-        if let Some(from) = &self.from {
+        // Without a branch there is only the commit to go by, so settle on one.
+        let head = self.detach.then(|| "HEAD".to_string());
+        if let Some(from) = self.from.take().or(head) {
             let commit = format!("{from}^{{commit}}");
             let args = ["rev-parse", "--verify", "--quiet", "--end-of-options"];
             let id = run_git(root, &[&args[..], &[&commit]].concat())
@@ -168,30 +170,26 @@ impl Start {
         Ok(self)
     }
 
-    /// Refuses a branch or folder the task already has if it isn't what was asked for.
-    fn check(
-        &self,
-        root: &Path,
-        what: &str,
-        branch: Option<&str>,
-        head: &str,
-    ) -> Result<(), String> {
+    /// Refuses the folder a task already has if it isn't what was asked for.
+    fn check_folder(&self, root: &Path, wt: &WorktreeEntry) -> Result<(), String> {
+        let head = wt.head.as_deref().unwrap_or_default();
         let contains = |from: &str| run_git(root, &["merge-base", "--is-ancestor", from, head]);
-        let problem = match (branch, &self.branch, &self.from) {
+        let problem = match (&wt.branch, &self.branch, &self.from) {
             (Some(has), _, _) if self.detach => format!("is on branch '{has}'"),
-            (has, Some(wanted), _) if has != Some(wanted) => {
+            (has, Some(wanted), _) if has.as_ref() != Some(wanted) => {
                 format!("is not on branch '{wanted}'")
             }
-            (_, _, Some(from)) if self.detach && from != head => {
-                format!("is at commit {head}, not {from}")
-            }
-            (_, _, Some(from)) if contains(from).is_err() => {
+            (None, _, Some(_)) if !self.detach => "has no branch".to_string(),
+            (None, _, Some(from)) if from != head => format!("is at commit {head}, not {from}"),
+            // The task may have added commits of its own since.
+            (Some(_), _, Some(from)) if contains(from).is_err() => {
                 format!("does not contain commit {from}")
             }
             _ => return Ok(()),
         };
         Err(format!(
-            "{what} already exists but {problem}; choose another name"
+            "this task already has the folder {}, but it {problem}; choose another name",
+            wt.path.display()
         ))
     }
 }
@@ -700,19 +698,19 @@ fn prepare_worktree(
         }
         if path.exists() {
             check_folder(root, path, existing)?;
-            check_worktree(root, wt, start)?;
+            start.check_folder(root, wt)?;
             return Ok(wt.branch.clone());
         }
-        // Git still has a record of the missing folder.
-        if let Some(branch) = &wt.branch {
-            check_worktree(root, wt, start)?;
-            // -f replaces that one record; `git worktree prune` would also drop those of
-            // other tasks.
-            run_git(root, &["worktree", "add", "-f", &path_arg, branch])?;
-            return Ok(Some(branch.clone()));
-        }
+        // Git still has a record of the missing folder. Remove only that one:
+        // `git worktree prune` would also drop those of other tasks.
         if let Some(reason) = work_in_record(root, wt)? {
-            return Err(format!("the folder {path_arg} is missing, and {reason}"));
+            return Err(format!(
+                "the folder {path_arg} is missing, and {reason}; put the folder back, or to \
+                 drop what git still has of it, run: git worktree remove \"{path_arg}\""
+            ));
+        }
+        if wt.branch.is_some() {
+            start.check_folder(root, wt)?;
         }
         run_git(root, &["worktree", "remove", &path_arg])?;
     }
@@ -727,10 +725,17 @@ fn prepare_worktree(
         run_git(root, &["worktree", "add", "--detach", &path_arg, from])?;
         return Ok(None);
     }
-    let branch = start.branch.as_deref().unwrap_or(task_branch);
+    // A folder that was missing comes back on the branch it had, with the task's commits.
+    let had = existing.and_then(|wt| wt.branch.as_deref());
+    let branch = had.or(start.branch.as_deref()).unwrap_or(task_branch);
     let branch_ref = format!("refs/heads/{branch}");
     if let Ok(head) = run_git(root, &["rev-parse", "--verify", "--quiet", &branch_ref]) {
-        start.check(root, &format!("branch '{branch}'"), Some(branch), &head)?;
+        if had.is_none() && start.from.as_ref().is_some_and(|from| *from != head) {
+            return Err(format!(
+                "branch '{branch}' already exists and is at commit {head}, not {from}; \
+                 leave out --from to continue on it, or choose another name"
+            ));
+        }
         run_git(root, &["worktree", "add", &path_arg, branch])?;
     } else {
         run_git(root, &["worktree", "add", "-b", branch, &path_arg, from])?;
@@ -738,41 +743,55 @@ fn prepare_worktree(
     Ok(Some(branch.to_string()))
 }
 
-/// Refuses the worktree a task already has if it isn't what was asked for.
-fn check_worktree(root: &Path, wt: &WorktreeEntry, start: &Start) -> Result<(), String> {
-    let what = format!("this task's folder {}", wt.path.display());
-    let head = wt.head.as_deref().unwrap_or_default();
-    start.check(root, &what, wt.branch.as_deref(), head)
-}
-
-/// Adds the folder that holds a worktree to git's local exclude file, unless it is ignored
-/// already. Otherwise the main checkout would look dirty from then on.
-fn exclude_worktrees(main_root: &Path, path: &Path) -> Result<(), String> {
+/// Adds a new worktree to git's local exclude file, unless git ignores it already.
+/// Otherwise the main checkout would look dirty from then on.
+fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
     let (main_root, path) = (canonical(main_root), canonical(path));
-    let Some(holder) = path.strip_prefix(&main_root).ok().and_then(Path::parent) else {
+    let Ok(inside) = path.strip_prefix(&main_root) else {
         return Ok(());
     };
-    let names: Vec<_> = holder.iter().map(|name| name.to_string_lossy()).collect();
+    let names: Vec<_> = inside.iter().map(|name| name.to_string_lossy()).collect();
     let checked = Command::new("git")
-        .args(["check-ignore", "--quiet"])
-        .arg(holder.join("x"))
+        .args(["check-ignore", "--quiet", "--", &names.join("/")])
         .current_dir(&main_root)
         .output()
         .map_err(|e| format!("failed to execute git: {e}"))?;
     // 0 means ignored, 1 not ignored, and anything else that there is no checkout to keep clean.
-    if names.is_empty() || checked.status.code() != Some(1) {
+    if checked.status.code() != Some(1) {
         return Ok(());
     }
+    // `.worktrees` holds nothing else. Another folder may have files of the user's in it.
+    let hidden = match names.first() {
+        Some(first) if first == ".worktrees" => first.to_string(),
+        _ => names.join("/"),
+    };
+    let mut rule = String::from("/");
+    for c in hidden.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            rule.push('\\');
+        }
+        rule.push(c);
+    }
+
     let file = run_git(&main_root, &["rev-parse", "--git-path", "info/exclude"])?;
     let file = main_root.join(file);
-    let mut text = fs::read_to_string(&file).unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!("/{}/\n", names.join("/")));
-    fs::create_dir_all(file.parent().unwrap_or(&main_root))
-        .and_then(|()| fs::write(&file, text))
-        .map_err(|e| format!("failed to write {}: {e}", file.display()))
+    let fail = |e: std::io::Error| format!("failed to change {}: {e}", file.display());
+    let old = match fs::read(&file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        old => old.map_err(fail)?,
+    };
+    let gap = if old.is_empty() || old.ends_with(b"\n") {
+        ""
+    } else {
+        "\n"
+    };
+    fs::create_dir_all(file.parent().unwrap_or(&main_root)).map_err(fail)?;
+    File::options()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut file| file.write_all(format!("{gap}{rule}/\n").as_bytes()))
+        .map_err(fail)
 }
 
 fn main() -> ExitCode {
@@ -945,7 +964,7 @@ fn handle_acquire(
     if let Some((_, wt)) = held {
         check_folder(root, &target_path, wt)?;
         if let Some(wt) = wt {
-            check_worktree(root, wt, &start)?;
+            start.check_folder(root, wt)?;
         }
     }
     let branch = match held {
@@ -954,7 +973,7 @@ fn handle_acquire(
         None => prepare_worktree(root, &target_path, existing, &task_branch, &start)?,
     };
     if use_worktree {
-        if let Err(e) = exclude_worktrees(&main_root, &target_path) {
+        if let Err(e) = exclude_worktree(&main_root, &target_path) {
             eprintln!("Warning: git status will list the worktree as a new file: {e}");
         }
     }

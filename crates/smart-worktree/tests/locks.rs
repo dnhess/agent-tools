@@ -1590,9 +1590,8 @@ fn a_branch_keeps_its_start_when_its_task_comes_back() {
     let error = repo.error(&["acquire", "--task", "one", "--detach"]);
     assert!(error.contains("is on branch 'agent/one'"), "{error}");
 
-    // The same for a branch whose folder is gone.
-    repo.json(&["release", "--task", "one"]);
-    repo.git(&["worktree", "remove", repo.worktree("one").to_str().unwrap()]);
+    // The same if its folder is gone but git still has the record.
+    fs::remove_dir_all(&path).unwrap();
     let error = repo.error(&["acquire", "--task", "one", "--from", &newer]);
     assert!(error.contains("does not contain commit"), "{error}");
     assert_eq!(repo.json(&args)["commit"], json!(work));
@@ -1649,4 +1648,137 @@ fn a_worktree_folder_that_is_already_ignored_is_not_excluded_again() {
     repo.json(&["acquire", "--task", "one", "--force-worktree"]);
     let exclude = repo.dir.join(".git").join("info").join("exclude");
     assert_eq!(fs::read_to_string(exclude).unwrap(), "# mine\n/.worktrees/");
+}
+
+#[test]
+fn a_missing_folder_with_staged_work_is_not_replaced() {
+    let repo = TestRepo::new();
+    let path = folder(&repo.json(&["acquire", "--task", "one", "--branch", "topic"]));
+    write(path.join("draft"), "staged");
+    git_out(&repo.worktree("one"), &["add", "draft"]);
+    let moved = repo.dir.join("moved");
+    fs::rename(&path, &moved).unwrap();
+
+    let error = repo.error(&["acquire", "--task", "one", "--branch", "topic"]);
+    assert!(
+        error.contains("is missing, and it has staged changes"),
+        "{error}"
+    );
+    fs::rename(&moved, &path).unwrap();
+    assert_eq!(
+        git_out(&repo.worktree("one"), &["show", ":draft"]),
+        "staged"
+    );
+}
+
+#[test]
+fn a_missing_folder_is_not_recreated_on_a_branch_now_open_elsewhere() {
+    let repo = TestRepo::new();
+    let args = ["acquire", "--task", "one", "--branch", "topic"];
+    let path = folder(&repo.json(&args));
+    fs::remove_dir_all(&path).unwrap();
+    let elsewhere = repo.dir.join("elsewhere");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-f",
+        elsewhere.to_str().unwrap(),
+        "topic",
+    ]);
+
+    let error = repo.error(&args);
+    assert!(error.contains("topic"), "{error}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn asking_for_a_start_without_detach_never_gives_a_folder_without_a_branch() {
+    let repo = TestRepo::new();
+    let base = head_of(&repo.dir);
+    repo.json(&["acquire", "--task", "one", "--detach", "--from", &base]);
+    let error = repo.error(&["acquire", "--task", "one", "--from", &base]);
+    assert!(error.contains("has no branch"), "{error}");
+}
+
+#[test]
+fn an_existing_branch_is_taken_over_only_at_the_start_that_was_asked_for() {
+    let repo = TestRepo::new();
+    let old = head_of(&repo.dir);
+    let new = commit(&repo.dir);
+    repo.git(&["branch", "existing"]);
+    let on_branch = ["acquire", "--task", "one", "--branch", "existing"];
+
+    let error = repo.error(&[&on_branch[..], &["--from", &old]].concat());
+    assert!(
+        error.contains(&format!("is at commit {new}, not {old}")),
+        "{error}"
+    );
+    assert!(
+        error.contains("leave out --from to continue on it"),
+        "{error}"
+    );
+    let result = repo.json(&[&on_branch[..], &["--from", &new]].concat());
+    assert_eq!(result["commit"], json!(new));
+    // Asking for the same again gives the same folder.
+    assert_eq!(folder(&repo.json(&on_branch)), folder(&result));
+}
+
+#[test]
+fn detach_alone_means_the_current_commit() {
+    let repo = TestRepo::new();
+    let args = ["acquire", "--task", "look", "--detach"];
+    let first = repo.json(&args);
+    assert_eq!(folder(&repo.json(&args)), folder(&first));
+    commit(&repo.dir);
+    let error = repo.error(&args);
+    assert!(error.contains("is at commit"), "{error}");
+}
+
+#[test]
+fn excluding_a_worktree_keeps_the_rules_that_were_there() {
+    let repo = TestRepo::new();
+    let info = repo.dir.join(".git").join("info");
+    fs::create_dir_all(&info).unwrap();
+    // Not UTF-8, and without a line break at the end.
+    fs::write(info.join("exclude"), b"# caf\xe9\n/mine").unwrap();
+    write(repo.dir.join("mine"), "ignored");
+
+    repo.json(&["acquire", "--task", "one", "--force-worktree"]);
+    let text = fs::read(info.join("exclude")).unwrap();
+    assert_eq!(text, b"# caf\xe9\n/mine\n/.worktrees/\n");
+    assert_eq!(git_out(&repo.dir, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn a_worktree_in_a_folder_of_the_users_hides_only_itself() {
+    let repo = TestRepo::new();
+    write(repo.dir.join("src").join("new.rs"), "work");
+    // A rule for some other name in the folder says nothing about the worktree.
+    ignore(&repo, "/other/x\n");
+    for (task, dir) in [
+        ("one", "src"),
+        ("two", "other"),
+        ("three", "."),
+        ("four", "wt[1]"),
+    ] {
+        let args = ["acquire", "--task", task, "--detach", "--worktree-dir", dir];
+        assert!(folder(&repo.json(&args)).exists());
+    }
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(git_out(&repo.dir, &status), "?? src/new.rs");
+}
+
+#[test]
+fn a_worktree_outside_the_checkout_needs_no_rule() {
+    let repo = TestRepo::new();
+    let outside = TestRepo::new();
+    let dir = outside.dir.join("worktrees");
+    let args = ["acquire", "--task", "one", "--detach", "--worktree-dir"];
+    let out = repo.run(&[&args[..], &[dir.to_str().unwrap()]].concat());
+    assert!(out.status.success());
+    assert_eq!(stderr(&out), "");
+    let exclude = repo.dir.join(".git").join("info").join("exclude");
+    let text = fs::read_to_string(exclude).unwrap_or_default();
+    assert!(!text.contains("worktrees"), "{text}");
 }
