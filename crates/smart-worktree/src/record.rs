@@ -72,8 +72,11 @@ pub fn start(lock: &mut AgentLock, lock_dir: &Path, sessions: &[String]) {
     if let Some(state) = state.as_object_mut() {
         state.remove("uncommitted");
     }
+    // Windows marks some paths in a way that other programs don't expect.
+    let repo_path = repo.to_string_lossy();
+    let repo_path = repo_path.strip_prefix(r"\\?\").unwrap_or(&repo_path);
     let record = json!({
-        "repo": repo.to_string_lossy(),
+        "repo": repo_path,
         "task": lock.display_name(),
         "sessions": sessions.iter().map(described).collect::<Vec<_>>(),
         "folder": lock.path,
