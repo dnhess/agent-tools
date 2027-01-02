@@ -17,10 +17,19 @@ smart-worktree cleanup --dry-run
 smart-worktree prune
 ```
 
-`acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
+`acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default, 0 for never). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
+
+- **Acquiring again** with the same task name and the same `--pid` (or none both times) returns the same folder and renews the lock. After a release, the task gets its old folder back on whatever branch it was left.
+- **`acquire` fails instead of sharing a folder** if the task is already active under another owner, if another active task has the same short name ("Fix Auth" and "fix/auth" are both `fix-auth`), or if `.worktrees/<slug>` is not a worktree of this repo. Stop there; don't carry on in the main folder.
+- **`acquire` also fails if git no longer recognises the task's folder**, for example because its `.git` file is gone. Git commands there would act on another checkout. The files stay as they are, and the error says how to repair the folder.
+- **`release`** needs the task's name (or its short name) and the `--pid` it was acquired with, if any. Otherwise it fails and the lock stays. `release --force` frees any lock; use it only when the agent is gone.
+- **`cleanup`** never removes a worktree that is locked, contains another worktree, or is the one you are in. `--all` also removes clean worktrees with unmerged work, but keeps their branches. A worktree whose commit is on no branch, tag or remote is skipped, and the output says how to keep that commit.
+- **`prune`** clears git's record of a worktree whose folder is gone, but only if the record holds no work. It keeps one that is locked, has staged changes or an unfinished merge or rebase, or has a commit that is on no branch, tag or remote. For each one it keeps, it prints the reason and the command that clears it anyway. `cleanup` leaves missing folders alone.
+
+Upgrade all the binaries together. `acp-router` and `agent-overnight` now stop with an error if `smart-worktree` is missing or too old to understand them.
 
 ### 2. `acp-router`
-Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch and automatic Graphiti MCP injection into `session/new`.
+Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch (the agent runs in the chosen folder, and sessions inside your checkout move to the same subfolder there) and automatic Graphiti MCP injection into `session/new`.
 
 ```sh
 acp-router --agent opencode --mcp-url http://127.0.0.1:8000/mcp/ --auto-worktree --task refactor-api
@@ -50,8 +59,10 @@ Unattended run wrapper that acquires an opt-in `smart-worktree`, executes `claud
 ```sh
 agent-overnight --task refactor-auth --prompt-file prompt.md --agent claude --record-memory
 agent-overnight --task fix-lint --prompt-file prompt.md --agent grok --sandbox strict --extra-arg --model --extra-arg grok-4
-agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir ~/my-repo
+agent-overnight --task nightly-audit --prompt-file prompt.md --remote dnhess@agent-vm --remote-dir /home/you/my-repo
 ```
+
+Give `--remote-dir` as an absolute path on the remote machine, because `~` is expanded by your local shell or passed through quoted, never expanded to the remote home directory.
 
 ## Checks
 
@@ -71,5 +82,5 @@ Run one part with `scripts/check.sh lint`, `test` or `mutants`. `scripts/check.s
 ```sh
 cargo test --workspace
 cargo build --release --workspace
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```

@@ -1,129 +1,22 @@
 //! Runs the real binary against throwaway git repositories.
 
-use serde_json::Value;
+mod support;
+
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
-struct TestRepo {
-    dir: PathBuf,
-}
-
-impl TestRepo {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "smart-worktree-test-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let repo = TestRepo { dir };
-        repo.git(&["init", "--quiet"]);
-        repo.git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "-m",
-            "initial",
-        ]);
-        repo
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&self.dir)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_smart-worktree"))
-            .args(args)
-            .current_dir(&self.dir)
-            .output()
-            .unwrap()
-    }
-
-    fn json(&self, args: &[&str]) -> Value {
-        let out = self.run(&[args, &["--json"]].concat());
-        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
-        serde_json::from_slice(&out.stdout).unwrap()
-    }
-
-    fn acquire(&self, task: &str) -> Value {
-        self.json(&["acquire", "--task", task])
-    }
-
-    fn acquire_for(&self, task: &str, pid: u32) -> Value {
-        self.json(&["acquire", "--task", task, "--pid", &pid.to_string()])
-    }
-
-    fn lock_dir(&self) -> PathBuf {
-        self.dir.join(".git").join("agent-locks")
-    }
-
-    fn write_lock(&self, task: &str, lock: &Value) {
-        fs::create_dir_all(self.lock_dir()).unwrap();
-        fs::write(
-            self.lock_dir().join(format!("{task}.json")),
-            lock.to_string(),
-        )
-        .unwrap();
-    }
-
-    /// Rewrites a lock so it looks like it was taken `hours` ago.
-    fn age_lock(&self, task: &str, hours: u64) {
-        let path = self.lock_dir().join(format!("{task}.json"));
-        let mut lock: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        lock["created_at_unix"] = (now() - hours * 3600).into();
-        self.write_lock(task, &lock);
-    }
-}
-
-impl Drop for TestRepo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn stderr(out: &Output) -> String {
-    String::from_utf8_lossy(&out.stderr).into_owned()
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-fn folder(result: &Value) -> PathBuf {
-    Path::new(result["path"].as_str().unwrap())
-        .canonicalize()
-        .unwrap()
-}
+use std::time::{Duration, Instant};
+use support::{folder, now, smart_worktree, stderr, TestRepo};
 
 /// The PID of a process that has already exited.
 fn dead_pid() -> u32 {
     let mut child = Command::new("git")
         .arg("--version")
-        .stdout(std::process::Stdio::null())
+        .stdout(Stdio::null())
         .spawn()
         .unwrap();
     child.wait().unwrap();
@@ -149,7 +42,7 @@ fn second_task_gets_its_own_folder() {
     assert_eq!(first["mode"], "in-place");
     assert_eq!(second["mode"], "worktree");
     assert_ne!(folder(&first), folder(&second));
-    assert_eq!(second["reaped_stale_locks"], serde_json::json!([]));
+    assert_eq!(second["reaped_stale_locks"], json!([]));
 }
 
 #[test]
@@ -203,7 +96,7 @@ fn lock_of_a_dead_owner_is_reaped() {
     repo.acquire_for("one", dead_pid());
     let second = repo.acquire("two");
 
-    assert_eq!(second["reaped_stale_locks"], serde_json::json!(["one"]));
+    assert_eq!(second["reaped_stale_locks"], json!(["one"]));
     assert_eq!(second["mode"], "in-place");
 }
 
@@ -232,7 +125,7 @@ fn lock_without_an_owner_expires_by_age() {
     repo.age_lock("one", 25);
     assert_eq!(repo.json(&["status"])["active_locks"][0]["stale"], true);
     let second = repo.acquire("two");
-    assert_eq!(second["reaped_stale_locks"], serde_json::json!(["one"]));
+    assert_eq!(second["reaped_stale_locks"], json!(["one"]));
     assert_eq!(second["mode"], "in-place");
 }
 
@@ -252,7 +145,7 @@ fn zero_is_not_an_owner_pid() {
 #[test]
 fn old_format_lock_files_still_count() {
     let old_lock = |task: &str, pid: u32| {
-        serde_json::json!({
+        json!({
             "task": task,
             "mode": "in-place",
             "path": "/somewhere",
@@ -265,7 +158,7 @@ fn old_format_lock_files_still_count() {
     repo.write_lock("dead", &old_lock("dead", dead_pid()));
     let result = repo.acquire("new");
 
-    assert_eq!(result["reaped_stale_locks"], serde_json::json!(["dead"]));
+    assert_eq!(result["reaped_stale_locks"], json!(["dead"]));
     assert_eq!(result["mode"], "worktree");
 }
 
@@ -282,7 +175,1153 @@ fn cleanup_dry_run_changes_nothing() {
     let before = listing(&repo.lock_dir());
     let result = repo.json(&["cleanup", "--dry-run"]);
 
-    assert_eq!(result["reaped_stale_locks"], serde_json::json!(["one"]));
+    assert_eq!(result["reaped_stale_locks"], json!(["one"]));
     assert_eq!(listing(&repo.lock_dir()), before);
     assert!(repo.dir.join(".worktrees").join("two").exists());
+}
+
+fn action(cleanup: &Value, path: &Path) -> String {
+    let items = cleanup["items"].as_array().unwrap();
+    let item = items
+        .iter()
+        .find(|i| Path::new(i["path"].as_str().unwrap()).file_name() == path.file_name())
+        .unwrap_or_else(|| panic!("{} not in {cleanup:#}", path.display()));
+    format!(
+        "{}: {}",
+        item["action"].as_str().unwrap(),
+        item["reason"].as_str().unwrap()
+    )
+}
+
+#[test]
+fn cleanup_keeps_worktrees_with_an_active_lock() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    repo.acquire("two");
+    repo.acquire("three");
+    repo.json(&["release", "--task", "three"]);
+    let (locked, free) = (repo.worktree("two"), repo.worktree("three"));
+
+    for args in [&["cleanup"][..], &["cleanup", "--all"]] {
+        let preview = repo.json(&[args, &["--dry-run"]].concat());
+        assert!(action(&preview, &locked).starts_with("skipped: locked by active task 'two'"));
+        if free.exists() {
+            assert!(action(&preview, &free).starts_with("would-remove: "));
+        }
+        let free_existed = free.exists();
+        let result = repo.json(args);
+        assert!(action(&result, &locked).starts_with("skipped: locked by active task 'two'"));
+        assert_eq!(
+            result["items"].as_array().unwrap().len(),
+            1 + usize::from(free_existed)
+        );
+        assert!(locked.exists());
+        assert!(!free.exists());
+        assert!(repo.lock_file("two").exists());
+    }
+}
+
+#[test]
+fn cleanup_keeps_a_worktree_whose_subfolder_is_locked() {
+    let repo = TestRepo::new();
+    repo.json(&["acquire", "--task", "two", "--force-worktree"]);
+    let inside = repo.worktree("two").join("nested");
+    fs::create_dir(&inside).unwrap();
+    let mut lock = repo.read_lock("two");
+    lock["path"] = inside.to_str().unwrap().into();
+    repo.write_lock("two", &lock);
+
+    let result = repo.json(&["cleanup", "--all"]);
+    assert!(action(&result, &repo.worktree("two")).starts_with("skipped: locked by active task"));
+    assert!(repo.worktree("two").exists());
+}
+
+#[test]
+fn cleanup_keeps_a_worktree_that_contains_another() {
+    let repo = TestRepo::new();
+    let (outer, inner) = (repo.worktree("outer"), repo.worktree("outer").join("inner"));
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/outer",
+        outer.to_str().unwrap(),
+    ]);
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/inner",
+        inner.to_str().unwrap(),
+    ]);
+    fs::write(
+        repo.dir.join(".git").join("info").join("exclude"),
+        "inner/\n",
+    )
+    .unwrap();
+
+    let preview = repo.json(&["cleanup", "--all", "--dry-run"]);
+    let result = repo.json(&["cleanup", "--all"]);
+    for (cleanup, removal) in [(&preview, "would-remove"), (&result, "removed")] {
+        assert!(action(cleanup, &outer).starts_with("skipped: contains another worktree"));
+        assert!(action(cleanup, &inner).starts_with(removal));
+    }
+    assert!(outer.exists());
+    assert!(!inner.exists());
+}
+
+#[test]
+fn cleanup_keeps_the_worktree_it_runs_in() {
+    let repo = TestRepo::new();
+    let here = repo.worktree("here");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/here",
+        here.to_str().unwrap(),
+    ]);
+
+    let result = repo.json_in(&here, &["cleanup", "--all"]);
+    assert!(action(&result, &here).starts_with("skipped: current worktree"));
+    assert!(here.exists());
+}
+
+#[test]
+fn cleanup_keeps_worktrees_locked_in_git() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("kept");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/kept",
+        path.to_str().unwrap(),
+    ]);
+    repo.git(&["worktree", "lock", path.to_str().unwrap()]);
+
+    for args in [&["cleanup", "--dry-run"][..], &["cleanup"]] {
+        assert!(action(&repo.json(args), &path).starts_with("skipped: locked in git"));
+    }
+}
+
+#[test]
+fn cleanup_continues_after_a_failed_removal() {
+    let repo = TestRepo::new();
+    let (bad, good) = (repo.worktree("bad"), repo.worktree("good"));
+    for (path, branch) in [(&bad, "agent/bad"), (&good, "agent/good")] {
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ]);
+    }
+    // Git refuses to remove a worktree with an initialised submodule, even a clean one.
+    let admin = repo.dir.join(".git").join("worktrees").join("bad");
+    fs::create_dir_all(admin.join("modules").join("sub")).unwrap();
+
+    let result = repo.json(&["cleanup"]);
+    assert!(action(&result, &bad).starts_with("failed: git worktree remove"));
+    assert!(action(&result, &good).starts_with("removed: "));
+    assert!(bad.exists());
+    assert!(!good.exists());
+}
+
+#[test]
+fn cleanup_never_deletes_another_tasks_lock_by_folder_name() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("one");
+    repo.acquire("one");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/one",
+        path.to_str().unwrap(),
+    ]);
+
+    repo.json(&["cleanup"]);
+    assert!(!path.exists());
+    assert!(repo.lock_file("one").exists());
+}
+
+#[test]
+fn acquiring_inside_a_worktree_does_not_nest() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    repo.acquire("two");
+    let third = repo.json_in(&repo.worktree("two"), &["acquire", "--task", "three"]);
+
+    assert_eq!(
+        folder(&third),
+        repo.worktree("three").canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn in_place_means_the_current_checkout() {
+    let repo = TestRepo::new();
+    let other = repo.worktree("other");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "other",
+        other.to_str().unwrap(),
+    ]);
+    let result = repo.json_in(&other, &["acquire", "--task", "one"]);
+
+    assert_eq!(result["mode"], "in-place");
+    assert_eq!(folder(&result), other.canonicalize().unwrap());
+}
+
+#[test]
+fn a_folder_held_by_another_task_is_refused() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("two");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/two",
+        path.to_str().unwrap(),
+    ]);
+    repo.json_in(&path, &["acquire", "--task", "holder"]);
+
+    let error = repo.error(&["acquire", "--task", "two"]);
+    assert!(error.contains("already in use by task 'holder'"), "{error}");
+    assert!(!repo.lock_file("two").exists());
+}
+
+#[test]
+fn different_names_with_the_same_slug_are_refused() {
+    let repo = TestRepo::new();
+    repo.acquire("Fix Auth");
+    assert_eq!(repo.read_lock("fix-auth")["name"], "Fix Auth");
+
+    let error = repo.error(&["acquire", "--task", "fix/auth"]);
+    assert!(error.contains("'Fix Auth'"), "{error}");
+    repo.acquire("Fix Auth");
+}
+
+#[test]
+fn the_same_owner_can_acquire_again() {
+    let repo = TestRepo::new();
+    repo.acquire_for("one", std::process::id());
+    assert_eq!(
+        repo.acquire_for("one", std::process::id())["mode"],
+        "in-place"
+    );
+}
+
+#[test]
+fn a_task_with_another_live_owner_is_refused() {
+    let repo = TestRepo::new();
+    repo.acquire_for("one", std::process::id());
+    let mut other = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(&repo.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let error = repo.error(&["acquire", "--task", "one", "--pid", &other.id().to_string()]);
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    assert!(
+        error.contains(&format!("pid {}", std::process::id())),
+        "{error}"
+    );
+    assert_eq!(repo.read_lock("one")["pid"], std::process::id());
+}
+
+#[test]
+fn reacquiring_returns_the_same_folder_and_renews_the_lock() {
+    let repo = TestRepo::new();
+    let first = repo.acquire_for("one", std::process::id());
+    // The agent's own edits must not push it into a second folder.
+    fs::write(repo.dir.join("edited.txt"), "work").unwrap();
+    repo.age_lock("one", 5);
+    let again = repo.acquire_for("one", std::process::id());
+
+    assert_eq!(again["mode"], "in-place");
+    assert_eq!(again["branch"], Value::Null);
+    assert_eq!(folder(&again), folder(&first));
+    let lock = repo.read_lock("one");
+    assert_eq!(lock["pid"], std::process::id());
+    assert!(now() - lock["created_at_unix"].as_u64().unwrap() < 3600);
+
+    let second = repo.acquire("two");
+    repo.json(&["release", "--task", "one", "--force"]);
+    fs::remove_file(repo.dir.join("edited.txt")).unwrap();
+    let again = repo.acquire("two");
+    assert_eq!(again["mode"], "worktree");
+    assert_eq!(again["branch"], "agent/two");
+    assert_eq!(folder(&again), folder(&second));
+}
+
+#[test]
+fn a_lock_without_an_owner_cannot_be_claimed_with_a_pid() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    let me = std::process::id().to_string();
+    let error = repo.error(&["acquire", "--task", "one", "--pid", &me]);
+    assert!(error.contains("release --task"), "{error}");
+    assert_eq!(repo.read_lock("one")["pid"], Value::Null);
+}
+
+#[test]
+fn an_owned_lock_needs_its_pid_to_acquire_again() {
+    let repo = TestRepo::new();
+    repo.acquire_for("one", std::process::id());
+    let error = repo.error(&["acquire", "--task", "one"]);
+    let owner = format!("pid {}", std::process::id());
+    assert!(error.contains(&owner), "{error}");
+}
+
+#[test]
+fn reacquiring_replaces_a_folder_that_is_gone() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    repo.acquire("two");
+    fs::remove_dir_all(repo.worktree("two")).unwrap();
+
+    let again = repo.acquire("two");
+    assert_eq!(again["mode"], "worktree");
+    assert!(repo.worktree("two").join(".git").exists());
+}
+
+#[test]
+fn reacquiring_never_returns_a_folder_that_is_no_longer_a_worktree() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    repo.acquire("two");
+    let path = repo.worktree("two");
+    repo.git(&["worktree", "remove", path.to_str().unwrap()]);
+    fs::create_dir(&path).unwrap();
+
+    let error = repo.error(&["acquire", "--task", "two"]);
+    assert!(
+        error.contains("not a worktree of this repository"),
+        "{error}"
+    );
+}
+
+#[test]
+fn force_worktree_moves_an_in_place_task_to_a_worktree() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    for _ in 0..2 {
+        let forced = repo.json(&["acquire", "--task", "one", "--force-worktree"]);
+        assert_eq!(forced["mode"], "worktree");
+        assert_eq!(
+            folder(&forced),
+            repo.worktree("one").canonicalize().unwrap()
+        );
+    }
+}
+
+#[test]
+fn a_leftover_folder_is_reused_only_if_it_is_this_tasks_worktree() {
+    let repo = TestRepo::new();
+    let force = |task| ["acquire", "--task", task, "--force-worktree"];
+    let path = |task| repo.worktree(task).to_str().unwrap().to_string();
+
+    repo.git(&["worktree", "add", "-q", "-b", "agent/mine", &path("mine")]);
+    assert_eq!(
+        folder(&repo.json(&force("mine"))),
+        repo.worktree("mine").canonicalize().unwrap()
+    );
+
+    fs::create_dir(repo.worktree("plain")).unwrap();
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "agent/frozen",
+        &path("frozen"),
+    ]);
+    repo.git(&["worktree", "lock", &path("frozen")]);
+    for (task, reason) in [
+        ("plain", "not a worktree of this repository"),
+        ("frozen", "locked in git"),
+    ] {
+        let error = repo.error(&force(task));
+        assert!(error.contains(reason), "{task}: {error}");
+        assert!(!repo.lock_file(task).exists());
+    }
+}
+
+#[test]
+fn a_deleted_worktree_can_be_recreated_on_its_branch() {
+    let repo = TestRepo::new();
+    let args = ["acquire", "--task", "one", "--force-worktree"];
+    repo.json(&args);
+    repo.json(&["release", "--task", "one"]);
+    fs::remove_dir_all(repo.worktree("one")).unwrap();
+
+    assert_eq!(repo.json(&args)["branch"], "agent/one");
+    assert!(repo.worktree("one").join(".git").exists());
+}
+
+#[test]
+fn the_real_git_error_is_shown() {
+    let repo = TestRepo::new();
+    // Git cannot create agent/one while a branch named "agent" exists.
+    repo.git(&["branch", "agent"]);
+    let error = repo.error(&["acquire", "--task", "one", "--force-worktree"]);
+    assert!(error.contains("refs/heads/agent"), "{error}");
+}
+
+#[test]
+fn an_unreadable_lock_is_an_error_naming_the_file() {
+    let repo = TestRepo::new();
+    fs::create_dir_all(repo.lock_dir()).unwrap();
+    fs::write(repo.lock_file("broken"), "{\"task\": \"bro").unwrap();
+
+    for args in [
+        &["acquire", "--task", "one"][..],
+        &["status"],
+        &["cleanup"],
+        &["cleanup", "--dry-run"],
+        &["prune"],
+        &["release", "--task", "broken", "--pid", "1"],
+    ] {
+        let error = repo.error(args);
+        assert!(error.contains("broken.json"), "{args:?}: {error}");
+    }
+    assert!(!repo.lock_file("one").exists());
+
+    repo.json(&["release", "--task", "broken"]);
+    fs::write(repo.lock_file("broken"), "{").unwrap();
+    repo.json(&["release", "--task", "broken", "--pid", "1", "--force"]);
+    assert!(!repo.lock_file("broken").exists());
+    repo.acquire("one");
+}
+
+#[test]
+fn locks_that_cannot_be_read_from_disk_are_an_error() {
+    let repo = TestRepo::new();
+    fs::create_dir_all(repo.lock_file("folder")).unwrap();
+    let error = repo.error(&["acquire", "--task", "one"]);
+    assert!(error.contains("folder.json"), "{error}");
+
+    fs::remove_dir_all(repo.lock_dir()).unwrap();
+    fs::write(repo.lock_dir(), "not a folder").unwrap();
+    let error = repo.error(&["cleanup", "--dry-run"]);
+    assert!(error.contains("agent-locks"), "{error}");
+}
+
+#[test]
+fn lock_files_are_replaced_whole() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    // A hard link keeps showing the old file only if the new one was renamed over it.
+    let old = repo.lock_dir().join("old-copy");
+    fs::hard_link(repo.lock_file("one"), &old).unwrap();
+    // Written in place, so the link shows it too.
+    repo.age_lock("one", 1);
+    let before = fs::read(&old).unwrap();
+    repo.acquire("one");
+
+    assert_eq!(fs::read(&old).unwrap(), before);
+    assert_ne!(fs::read(repo.lock_file("one")).unwrap(), before);
+    let mut names: Vec<_> = listing(&repo.lock_dir())
+        .into_iter()
+        .map(|(p, _)| p.file_name().unwrap().to_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["guard.lock", "old-copy", "one.json"]);
+}
+
+#[test]
+fn release_only_frees_the_owners_lock() {
+    let repo = TestRepo::new();
+    let (me, other) = (std::process::id().to_string(), dead_pid().to_string());
+    let release = ["release", "--task", "one"];
+    let with_pid = |pid| [&release[..], &["--pid", pid]].concat();
+
+    repo.acquire("one");
+    let error = repo.error(&with_pid(&me));
+    assert!(
+        error.contains("no pid") && error.contains("--force"),
+        "{error}"
+    );
+    assert_eq!(repo.json(&release)["released"], true);
+
+    repo.acquire_for("one", std::process::id());
+    for args in [release.to_vec(), with_pid(&other)] {
+        let error = repo.error(&args);
+        let owner = format!("pid {me}");
+        assert!(
+            error.contains(&owner) && error.contains("--force"),
+            "{error}"
+        );
+        assert!(repo.lock_file("one").exists());
+    }
+    assert_eq!(repo.json(&with_pid(&me))["released"], true);
+    assert!(!repo.lock_file("one").exists());
+    assert_eq!(repo.json(&with_pid(&me))["released"], false);
+}
+
+#[test]
+fn release_frees_the_lock_of_a_dead_owner() {
+    let repo = TestRepo::new();
+    repo.acquire_for("one", dead_pid());
+    assert_eq!(repo.json(&["release", "--task", "one"])["released"], true);
+}
+
+#[test]
+fn release_refuses_another_tasks_name_but_accepts_the_slug() {
+    let repo = TestRepo::new();
+    repo.acquire("fix/auth");
+    let error = repo.error(&["release", "--task", "fix auth"]);
+    assert!(
+        error.contains("'fix/auth'") && error.contains("--force"),
+        "{error}"
+    );
+    assert!(repo.lock_file("fix-auth").exists());
+
+    assert_eq!(
+        repo.json(&["release", "--task", "fix-auth"])["released"],
+        true
+    );
+}
+
+#[test]
+fn release_force_frees_any_lock() {
+    let repo = TestRepo::new();
+    repo.acquire_for("fix/auth", std::process::id());
+    let args = ["release", "--task", "fix auth", "--force"];
+    assert_eq!(repo.json(&args)["released"], true);
+    assert!(!repo.lock_file("fix-auth").exists());
+    assert_eq!(repo.json(&args)["released"], false);
+}
+
+#[test]
+fn release_accepts_the_name_used_to_acquire() {
+    let repo = TestRepo::new();
+    repo.acquire("Fix Auth");
+    assert_eq!(
+        repo.json(&["release", "--task", "Fix Auth"])["released"],
+        true
+    );
+    assert!(!repo.lock_file("fix-auth").exists());
+}
+
+#[test]
+fn mutating_commands_wait_for_the_guard_and_never_delete_it() {
+    for args in [
+        &["acquire", "--task", "two"][..],
+        &["release", "--task", "one"],
+        &["cleanup"],
+        &["prune"],
+    ] {
+        let repo = TestRepo::new();
+        repo.acquire("one");
+        let path = repo.lock_dir().join("guard.lock");
+        fs::write(&path, "same file").unwrap();
+        let guard = fs::File::options().write(true).open(&path).unwrap();
+        fs4::FileExt::lock(&guard).unwrap();
+
+        let mut child = Command::new(smart_worktree())
+            .args(args)
+            .current_dir(&repo.dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(700));
+        let waited = child.try_wait().unwrap().is_none();
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{args:?} never finished");
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        assert!(waited, "{args:?} did not wait for the guard");
+        assert!(status.success(), "{args:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "same file", "{args:?}");
+    }
+}
+
+#[test]
+fn stale_hours_sets_the_age_limit_and_zero_disables_it() {
+    let repo = TestRepo::new();
+    repo.acquire("one");
+    repo.age_lock("one", 1000);
+    let stale =
+        |hours| repo.json(&["status", "--stale-hours", hours])["active_locks"][0]["stale"].clone();
+    assert_eq!(stale("0"), false);
+    assert_eq!(stale("1001"), false);
+    assert_eq!(stale("999"), true);
+
+    let second = repo.json(&["acquire", "--task", "two", "--stale-hours", "0"]);
+    assert_eq!(second["mode"], "worktree");
+    let third = repo.json(&["acquire", "--task", "three", "--stale-hours", "999"]);
+    assert_eq!(third["reaped_stale_locks"], json!(["one"]));
+}
+
+#[test]
+fn prune_and_cleanup_reap_stale_locks() {
+    for command in ["prune", "cleanup"] {
+        let repo = TestRepo::new();
+        repo.acquire("old");
+        repo.acquire("new");
+        repo.age_lock("old", 25);
+        assert_eq!(repo.json(&[command])["reaped_stale_locks"], json!(["old"]));
+        assert!(!repo.lock_file("old").exists());
+        assert!(repo.lock_file("new").exists());
+    }
+}
+
+#[test]
+fn a_dirty_repo_gets_a_worktree() {
+    let repo = TestRepo::new();
+    fs::write(repo.dir.join("notes.txt"), "unsaved").unwrap();
+    assert_eq!(repo.acquire("one")["mode"], "worktree");
+}
+
+#[test]
+fn a_submodule_keeps_its_worktrees_in_its_own_folder() {
+    let (outer, library) = (TestRepo::new(), TestRepo::new());
+    outer.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        library.dir.to_str().unwrap(),
+        "lib",
+    ]);
+    let lib = outer.dir.join("lib");
+    for _ in 0..2 {
+        let first = outer.json_in(&lib, &["acquire", "--task", "one"]);
+        assert_eq!(first["mode"], "in-place");
+        assert_eq!(folder(&first), lib.canonicalize().unwrap());
+        fs::write(lib.join("edited.txt"), "work").unwrap();
+    }
+    let second = outer.json_in(&lib, &["acquire", "--task", "two"]);
+    let expected = lib.join(".worktrees").join("two");
+    assert_eq!(folder(&second), expected.canonicalize().unwrap());
+
+    let first = outer.json_in(&expected, &["acquire", "--task", "one"]);
+    assert_eq!(folder(&first), lib.canonicalize().unwrap());
+}
+
+/// Adds a worktree the way git or an older version would, without a lock.
+fn add_worktree(repo: &TestRepo, branch: &str, path: &Path) {
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        branch,
+        path.to_str().unwrap(),
+    ]);
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn acquire_keeps_git_records_of_worktrees_that_are_temporarily_missing() {
+    let repo = TestRepo::new();
+    let (path, away) = (repo.worktree("away"), repo.dir.join(".git").join("moved"));
+    add_worktree(&repo, "agent/away", &path);
+    fs::write(path.join("staged.txt"), "work").unwrap();
+    git_out(&path, &["add", "staged.txt"]);
+    fs::rename(&path, &away).unwrap();
+
+    repo.json(&["acquire", "--task", "new", "--force-worktree"]);
+
+    fs::rename(&away, &path).unwrap();
+    assert_eq!(git_out(&path, &["status", "--porcelain"]), "A  staged.txt");
+}
+
+#[test]
+fn a_task_gets_its_folder_back_after_its_agent_switched_branches() {
+    let repo = TestRepo::new();
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+    let first = repo.json(&args);
+    for (switch, branch) in [
+        (&["switch", "-q", "-c", "feat/x"][..], json!("feat/x")),
+        (&["switch", "-q", "--detach"], Value::Null),
+    ] {
+        git_out(&repo.worktree("two"), switch);
+        repo.json(&["release", "--task", "two"]);
+        let again = repo.json(&args);
+        assert_eq!(folder(&again), folder(&first));
+        assert_eq!(again["branch"], branch);
+    }
+}
+
+#[test]
+fn a_missing_folder_is_recreated_on_the_branch_it_had() {
+    let repo = TestRepo::new();
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+    repo.json(&args);
+    git_out(&repo.worktree("two"), &["switch", "-q", "-c", "feat/x"]);
+    repo.json(&["release", "--task", "two"]);
+    fs::remove_dir_all(repo.worktree("two")).unwrap();
+
+    assert_eq!(repo.json(&args)["branch"], "feat/x");
+    let head = git_out(&repo.worktree("two"), &["branch", "--show-current"]);
+    assert_eq!(head, "feat/x");
+}
+
+#[test]
+fn a_repo_with_a_separate_git_folder_keeps_worktrees_in_the_checkout() {
+    let repo = TestRepo::new();
+    let data = repo.dir.with_extension("data");
+    repo.git(&["init", "-q", "--separate-git-dir", data.to_str().unwrap()]);
+
+    for _ in 0..2 {
+        let first = repo.acquire("one");
+        assert_eq!(first["mode"], "in-place");
+        assert_eq!(folder(&first), repo.dir.canonicalize().unwrap());
+        fs::write(repo.dir.join("edited.txt"), "work").unwrap();
+    }
+    let second = repo.acquire("two");
+    let two = repo.worktree("two").canonicalize().unwrap();
+    // From a linked worktree git cannot say where the checkout is.
+    let third = repo.json_in(&two, &["acquire", "--task", "three"]);
+    let in_data = folder(&third).starts_with(data.canonicalize().unwrap());
+    fs::remove_dir_all(&data).unwrap();
+
+    assert_eq!(folder(&second), two);
+    assert!(!in_data, "{third:#}");
+}
+
+#[test]
+fn a_bare_repo_keeps_worktrees_in_its_own_folder() {
+    let repo = TestRepo::new();
+    let bare = repo.dir.join("bare.git");
+    repo.git(&["clone", "-q", "--bare", ".", "bare.git"]);
+    let linked = repo.dir.join("linked");
+    git_out(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "side",
+            linked.to_str().unwrap(),
+        ],
+    );
+
+    let result = repo.json_in(&linked, &["acquire", "--task", "one", "--force-worktree"]);
+    let expected = bare.join(".worktrees").join("one").canonicalize().unwrap();
+    assert_eq!(folder(&result), expected);
+}
+
+#[test]
+fn a_nested_worktree_from_an_older_version_is_reused_unless_held() {
+    let repo = TestRepo::new();
+    let outer = repo.worktree("outer");
+    let nested = outer.join(".worktrees").join("two");
+    add_worktree(&repo, "agent/outer", &outer);
+    add_worktree(&repo, "agent/two", &nested);
+
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+    let result = repo.json(&args);
+    assert_eq!(folder(&result), nested.canonicalize().unwrap());
+    assert_eq!(result["branch"], "agent/two");
+    repo.json(&["release", "--task", "two"]);
+
+    repo.json_in(&nested, &["acquire", "--task", "holder"]);
+    let error = repo.error(&args);
+    assert!(error.contains("already in use by task 'holder'"), "{error}");
+}
+
+#[test]
+fn the_main_checkout_is_never_reused_as_a_tasks_worktree() {
+    let repo = TestRepo::new();
+    repo.git(&["switch", "-q", "-c", "agent/one"]);
+    let error = repo.error(&["acquire", "--task", "one", "--force-worktree"]);
+    assert!(error.contains("agent/one"), "{error}");
+}
+
+#[test]
+fn an_interrupted_worktree_says_how_to_recover() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    let target = path.to_str().unwrap();
+    repo.git(&["worktree", "lock", "--reason", "initializing", target]);
+    let args = ["acquire", "--task", "one", "--force-worktree"];
+
+    let error = repo.error(&args);
+    assert!(error.contains("git worktree remove -f -f "), "{error}");
+    repo.git(&["worktree", "remove", "-f", "-f", target]);
+    repo.json(&args);
+}
+
+#[test]
+fn cleanup_all_keeps_unmerged_branches() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    let identity = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+    let commit = [
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "work",
+    ];
+    git_out(&path, &[&identity[..], &commit].concat());
+    let work = git_out(&path, &["rev-parse", "HEAD"]);
+
+    for (args, removal) in [
+        (&["cleanup", "--all", "--dry-run"][..], "would-remove: "),
+        (&["cleanup", "--all"], "removed: "),
+    ] {
+        let action = action(&repo.json(args), &path);
+        assert!(action.starts_with(removal), "{action}");
+        assert!(action.contains("branch 'agent/one' kept"), "{action}");
+    }
+    assert!(!path.exists());
+    assert_eq!(git_out(&repo.dir, &["rev-parse", "agent/one"]), work);
+}
+
+/// Commits in `dir` and returns the new commit.
+fn commit(dir: &Path) -> String {
+    let args = "-c user.name=T -c user.email=t@example.com -c commit.gpgsign=false \
+                commit -q --allow-empty -m work";
+    git_out(dir, &args.split_whitespace().collect::<Vec<_>>());
+    git_out(dir, &["rev-parse", "HEAD"])
+}
+
+fn add_detached_worktree(repo: &TestRepo, path: &Path) {
+    repo.git(&["worktree", "add", "-q", "--detach", path.to_str().unwrap()]);
+}
+
+fn git_records(repo: &TestRepo) -> String {
+    git_out(&repo.dir, &["worktree", "list", "--porcelain"])
+}
+
+#[test]
+fn staged_work_survives_while_its_folder_is_missing() {
+    for args in [&["cleanup"][..], &["cleanup", "--all"], &["prune"]] {
+        let repo = TestRepo::new();
+        let (path, away) = (repo.worktree("away"), repo.dir.join(".git").join("moved"));
+        add_worktree(&repo, "agent/away", &path);
+        fs::write(path.join("staged.txt"), "work").unwrap();
+        git_out(&path, &["add", "staged.txt"]);
+        fs::rename(&path, &away).unwrap();
+
+        let result = repo.json(args);
+
+        fs::rename(&away, &path).unwrap();
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim_end(),
+            "A  staged.txt",
+            "{args:?}: {}",
+            stderr(&status)
+        );
+        let expected = match args[0] {
+            "prune" => "kept: it has staged changes",
+            _ => "skipped: folder is missing",
+        };
+        let action = action(&result, &path);
+        assert!(action.starts_with(expected), "{args:?}: {action}");
+    }
+}
+
+#[test]
+fn prune_clears_records_that_hold_no_work() {
+    let repo = TestRepo::new();
+    let names = ["branch", "detached", "tagged", "pushed"];
+    add_worktree(&repo, "agent/branch", &repo.worktree("branch"));
+    commit(&repo.worktree("branch"));
+    for name in &names[1..] {
+        add_detached_worktree(&repo, &repo.worktree(name));
+    }
+    let tagged = commit(&repo.worktree("tagged"));
+    repo.git(&["update-ref", "refs/tags/v1", &tagged]);
+    let pushed = commit(&repo.worktree("pushed"));
+    repo.git(&["update-ref", "refs/remotes/origin/x", &pushed]);
+    add_worktree(&repo, "agent/present", &repo.worktree("present"));
+    for name in names {
+        fs::remove_dir_all(repo.worktree(name)).unwrap();
+    }
+
+    let result = repo.json(&["prune"]);
+    for name in names {
+        let action = action(&result, &repo.worktree(name));
+        assert!(action.starts_with("removed: "), "{name}: {action}");
+    }
+    assert_eq!(result["items"].as_array().unwrap().len(), names.len());
+    assert!(repo.worktree("present").exists());
+    let records = git_records(&repo);
+    assert_eq!(records.matches("worktree ").count(), 2, "{records}");
+    git_out(&repo.dir, &["rev-parse", "--verify", "agent/branch"]);
+}
+
+#[test]
+fn prune_keeps_records_that_may_still_matter() {
+    let repo = TestRepo::new();
+    for task in ["active", "frozen", "broken"] {
+        repo.json(&["acquire", "--task", task, "--force-worktree"]);
+    }
+    for task in ["frozen", "broken"] {
+        repo.json(&["release", "--task", task]);
+    }
+    let frozen = repo.worktree("frozen");
+    repo.git(&["worktree", "lock", frozen.to_str().unwrap()]);
+    let records = repo.dir.join(".git").join("worktrees");
+    fs::write(records.join("broken").join("index"), "not an index").unwrap();
+    add_detached_worktree(&repo, &repo.worktree("loose"));
+    let loose = commit(&repo.worktree("loose"));
+
+    let loose_reason = format!("its commit {loose} is on no branch");
+    let mut cases = vec![
+        ("active", "locked by active task 'active'"),
+        ("frozen", "locked in git"),
+        ("broken", "could not check it"),
+        ("loose", &loose_reason),
+    ];
+    let unfinished = [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ];
+    for marker in unfinished {
+        add_worktree(&repo, &format!("agent/{marker}"), &repo.worktree(marker));
+        fs::write(records.join(marker).join(marker), "").unwrap();
+        cases.push((marker, "unfinished"));
+    }
+    for (name, _) in &cases {
+        fs::remove_dir_all(repo.worktree(name)).unwrap();
+    }
+    let before = git_records(&repo);
+    let result = repo.json(&["prune"]);
+
+    assert_eq!(git_records(&repo), before);
+    for (name, reason) in cases {
+        let action = action(&result, &repo.worktree(name));
+        assert!(action.starts_with("kept: "), "{name}: {action}");
+        assert!(action.contains(reason), "{name}: {action}");
+        let force = if name == "frozen" { "-f -f " } else { "" };
+        let command = format!("git worktree remove {force}\"");
+        assert!(action.contains(&command), "{name}: {action}");
+    }
+
+    let text = repo.run(&["prune"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains(&loose_reason), "{text}");
+    repo.git(&[
+        "worktree",
+        "remove",
+        repo.worktree("loose").to_str().unwrap(),
+    ]);
+    assert!(!git_records(&repo).contains("loose"));
+}
+
+#[test]
+fn cleanup_all_keeps_detached_commits_that_nothing_else_has() {
+    let repo = TestRepo::new();
+    let (loose, on_main) = (repo.worktree("loose"), repo.worktree("on-main"));
+    add_detached_worktree(&repo, &loose);
+    add_detached_worktree(&repo, &on_main);
+    let work = commit(&loose);
+
+    for (args, removal) in [
+        (&["cleanup", "--all", "--dry-run"][..], "would-remove: "),
+        (&["cleanup", "--all"], "removed: "),
+    ] {
+        let result = repo.json(args);
+        let kept = action(&result, &loose);
+        assert!(kept.starts_with("skipped: "), "{kept}");
+        assert!(
+            kept.contains(&format!("git branch <name> {work}")),
+            "{kept}"
+        );
+        assert!(action(&result, &on_main).starts_with(removal));
+    }
+    assert!(loose.exists());
+    assert!(!on_main.exists());
+
+    repo.git(&["branch", "saved", &work]);
+    let result = repo.json(&["cleanup", "--all"]);
+    assert!(action(&result, &loose).starts_with("removed: "));
+    assert!(!loose.exists());
+}
+
+#[test]
+fn prune_says_what_it_did() {
+    let repo = TestRepo::new();
+    let prune = || {
+        let out = repo.run(&["prune"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(prune(), "No worktree folders are missing.\n");
+    repo.acquire("old");
+    repo.age_lock("old", 25);
+    assert!(prune().starts_with("Reaped stale locks: old\n"));
+}
+
+/// Ways a worktree's `.git` file can stop pointing at the worktree's own record.
+const BREAKAGES: [&str; 5] = [
+    "missing",
+    "other repo",
+    "other repo's worktree",
+    "sibling",
+    "a repo of its own",
+];
+
+fn break_worktree(repo: &TestRepo, other: &TestRepo, path: &Path, how: &str) {
+    let link = path.join(".git");
+    let points_to = |folder: PathBuf| format!("gitdir: {}\n", folder.display());
+    fs::remove_file(&link).unwrap();
+    match how {
+        "missing" => {}
+        "other repo" => fs::write(link, points_to(other.dir.join(".git"))).unwrap(),
+        "other repo's worktree" => {
+            add_worktree(other, "theirs", &other.worktree("theirs"));
+            fs::copy(other.worktree("theirs").join(".git"), link).unwrap();
+        }
+        "sibling" => {
+            add_worktree(repo, "sibling", &repo.worktree("sibling"));
+            fs::copy(repo.worktree("sibling").join(".git"), link).unwrap();
+        }
+        _ => {
+            git_out(path, &["init", "-q"]);
+        }
+    }
+}
+
+#[test]
+fn a_folder_that_stopped_being_the_tasks_worktree_is_refused() {
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+    for held in [false, true] {
+        for how in BREAKAGES {
+            let (repo, other) = (TestRepo::new(), TestRepo::new());
+            let first = repo.json(&args);
+            let path = repo.worktree("two");
+            fs::write(path.join("staged.txt"), "work").unwrap();
+            git_out(&path, &["add", "staged.txt"]);
+            if !held {
+                repo.json(&["release", "--task", "two"]);
+            }
+            break_worktree(&repo, &other, &path, how);
+            let (locks, theirs) = (listing(&repo.lock_dir()), git_records(&other));
+
+            let error = repo.error(&args);
+
+            let case = format!("held: {held}, {how}: {error}");
+            // On Windows git writes paths with forward slashes.
+            let slashes = |text: &str| text.replace('\\', "/");
+            let named = slashes(first["path"].as_str().unwrap());
+            assert!(slashes(&error).contains(&named), "{case}");
+            assert!(error.contains("no longer recognises it"), "{case}");
+            let root = git_out(&repo.dir, &["rev-parse", "--show-toplevel"]);
+            let repair = format!("git -C \"{root}\" worktree repair");
+            assert!(error.contains(&repair), "{case}");
+            let own_repo = how == "a repo of its own";
+            assert_eq!(error.contains("move its .git folder"), own_repo, "{case}");
+            assert_eq!(listing(&repo.lock_dir()), locks, "{case}");
+
+            // The advice works and keeps the staged work.
+            if own_repo {
+                fs::rename(path.join(".git"), repo.dir.join(".git").join("aside")).unwrap();
+            }
+            repo.git(&["worktree", "repair"]);
+            assert_eq!(folder(&repo.json(&args)), folder(&first), "{case}");
+            let status = git_out(&path, &["status", "--porcelain"]);
+            assert_eq!(status, "A  staged.txt", "{case}");
+            assert_eq!(git_records(&other), theirs, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_broken_folder_held_in_place_is_refused() {
+    let repo = TestRepo::new();
+    let path = repo.worktree("linked");
+    add_worktree(&repo, "side", &path);
+    let args = ["acquire", "--task", "one"];
+    let first = repo.json_in(&path, &args);
+    assert_eq!(first["mode"], "in-place");
+    fs::remove_file(path.join(".git")).unwrap();
+
+    let error = repo.error(&args);
+    assert!(error.contains("no longer recognises it"), "{error}");
+    repo.git(&["worktree", "repair"]);
+    assert_eq!(folder(&repo.json(&args)), folder(&first));
+}
+
+#[test]
+fn a_held_folder_that_git_has_no_record_of_is_refused() {
+    let repo = TestRepo::new();
+    repo.json(&["acquire", "--task", "two", "--force-worktree"]);
+    let path = repo.worktree("two");
+    fs::write(path.join("notes.txt"), "work").unwrap();
+    fs::remove_dir_all(repo.dir.join(".git").join("worktrees")).unwrap();
+    let args = ["acquire", "--task", "two", "--force-worktree"];
+
+    for args in [&args[..3], &args] {
+        let error = repo.error(args);
+        assert!(error.contains("no longer recognises it"), "{error}");
+        assert!(error.contains("move it elsewhere"), "{error}");
+        assert!(!error.contains("worktree repair"), "{error}");
+    }
+    let aside = repo.dir.join(".git").join("aside");
+    fs::rename(&path, &aside).unwrap();
+    let again = repo.json(&args);
+    assert_eq!(folder(&again), path.canonicalize().unwrap());
+    assert!(aside.join("notes.txt").exists());
+}
+
+#[test]
+fn a_task_keeps_a_checkout_that_git_cannot_list() {
+    let repo = TestRepo::new();
+    let data = repo.dir.with_extension("data");
+    repo.git(&["init", "-q", "--separate-git-dir", data.to_str().unwrap()]);
+    assert_eq!(repo.acquire("one")["mode"], "in-place");
+    let linked = repo.worktree("linked");
+    add_worktree(&repo, "side", &linked);
+
+    let out = repo.run_in(&linked, &["acquire", "--task", "one", "--json"]);
+    fs::remove_dir_all(&data).unwrap();
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let again: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(folder(&again), repo.dir.canonicalize().unwrap());
 }

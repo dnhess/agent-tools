@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,7 +42,7 @@ enum Commands {
         #[arg(long)]
         force_worktree: bool,
 
-        /// Base directory for worktrees relative to repo root
+        /// Base directory for worktrees, relative to the main worktree
         #[arg(long, default_value = ".worktrees")]
         worktree_dir: String,
 
@@ -54,6 +55,14 @@ enum Commands {
         /// Short task name / slug to release
         #[arg(long)]
         task: String,
+
+        /// PID that owns the lock, if it was acquired with one
+        #[arg(long)]
+        pid: Option<u32>,
+
+        /// Release the lock whoever owns it. Only for a lock whose agent is gone
+        #[arg(long)]
+        force: bool,
     },
     /// Show repository cleanliness, active locks, and worktrees
     Status {
@@ -63,7 +72,7 @@ enum Commands {
     },
     /// Remove merged agent worktrees and stale locks
     Cleanup {
-        /// Base directory for worktrees relative to repo root
+        /// Base directory for worktrees, relative to the main worktree
         #[arg(long, default_value = ".worktrees")]
         worktree_dir: String,
 
@@ -75,7 +84,8 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Also remove clean unmerged worktrees under worktree_dir
+        /// Also remove clean unmerged worktrees under worktree_dir; their branches are kept, and
+        /// so are worktrees whose commit is on no branch, tag or remote
         #[arg(long)]
         all: bool,
 
@@ -83,7 +93,7 @@ enum Commands {
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
-    /// Prune stale git worktree metadata and dead agent locks
+    /// Remove dead agent locks, and git's records of deleted worktrees that hold no work
     Prune {
         /// Auto-reap locks older than this many hours (or whose owner PID is dead)
         #[arg(long, default_value_t = 24)]
@@ -94,11 +104,19 @@ enum Commands {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct AgentLock {
     task: String,
+    /// Task name as given, before it was turned into a slug. Older locks lack it.
+    name: Option<String>,
     mode: String,
     path: String,
     /// Long-lived owner; `None` means the lock lasts until release or expiry.
     pid: Option<u32>,
     created_at_unix: u64,
+}
+
+impl AgentLock {
+    fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.task)
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -217,21 +235,47 @@ fn guard_locks(lock_dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_locks(lock_dir: &Path) -> Vec<(PathBuf, AgentLock)> {
+/// An unreadable lock is an error: skipping it would hand its folder to another task.
+fn read_lock(path: &Path) -> Result<Option<AgentLock>, String> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read lock {}: {e}", path.display())),
+    };
+    serde_json::from_str(&content).map(Some).map_err(|e| {
+        format!(
+            "unreadable lock {}: {e} (delete it if no agent is using it)",
+            path.display()
+        )
+    })
+}
+
+fn read_locks(lock_dir: &Path) -> Result<Vec<(PathBuf, AgentLock)>, String> {
+    let fail = |e| format!("failed to read {}: {e}", lock_dir.display());
+    let entries = match fs::read_dir(lock_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(fail(e)),
+    };
     let mut locks = Vec::new();
-    if let Ok(entries) = fs::read_dir(lock_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(lock) = serde_json::from_str::<AgentLock>(&content) {
-                        locks.push((path, lock));
-                    }
-                }
+    for entry in entries {
+        let path = entry.map_err(fail)?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            if let Some(lock) = read_lock(&path)? {
+                locks.push((path, lock));
             }
         }
     }
-    locks
+    Ok(locks)
+}
+
+/// Replaces the lock in one step, so a crash or a reader never sees half a file.
+fn write_lock(path: &Path, lock: &AgentLock) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(lock).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, json)
+        .and_then(|()| fs::rename(&tmp, path))
+        .map_err(|e| format!("failed to write lock {}: {e}", path.display()))
 }
 
 fn now_unix() -> u64 {
@@ -276,21 +320,43 @@ fn is_lock_stale(lock: &AgentLock, now: u64, max_age_secs: u64) -> (Option<bool>
     (alive, alive == Some(false) || expired)
 }
 
-fn reap_stale_locks(lock_dir: &Path, stale_hours: u64, dry_run: bool) -> Vec<String> {
+/// Splits off the stale locks and deletes them, unless this is a dry run.
+/// Returns the tasks they belonged to and the locks that are still active.
+fn reap_stale_locks(
+    lock_dir: &Path,
+    stale_hours: u64,
+    dry_run: bool,
+) -> Result<(Vec<String>, Vec<AgentLock>), String> {
     let now = now_unix();
     let max_age_secs = stale_hours.saturating_mul(3600);
     let mut reaped = Vec::new();
+    let mut active = Vec::new();
 
-    for (path, lock) in read_locks(lock_dir) {
+    for (path, lock) in read_locks(lock_dir)? {
         let (_alive, stale) = is_lock_stale(&lock, now, max_age_secs);
-        if stale {
-            if !dry_run {
-                let _ = fs::remove_file(&path);
-            }
-            reaped.push(lock.task);
+        if !stale {
+            active.push(lock);
+            continue;
         }
+        if !dry_run {
+            fs::remove_file(&path)
+                .map_err(|e| format!("failed to remove lock {}: {e}", path.display()))?;
+        }
+        reaped.push(lock.task);
     }
-    reaped
+    Ok((reaped, active))
+}
+
+/// Resolves links and case so two spellings of one folder compare equal, even if the
+/// end of the path does not exist.
+fn canonical(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    path.ancestors()
+        .find_map(|dir| {
+            let rest = path.strip_prefix(dir).ok()?;
+            Some(dir.canonicalize().ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn detect_base_branch(root: &Path, explicit: Option<&str>) -> String {
@@ -308,38 +374,210 @@ fn detect_base_branch(root: &Path, explicit: Option<&str>) -> String {
 #[derive(Debug)]
 struct WorktreeEntry {
     path: PathBuf,
+    head: Option<String>,
     branch: Option<String>,
+    /// The reason given to `git worktree lock`, if it is locked.
+    locked: Option<String>,
 }
 
 fn parse_porcelain_worktrees(porcelain: &str) -> Vec<WorktreeEntry> {
-    let mut entries = Vec::new();
-    let mut cur_path: Option<PathBuf> = None;
-    let mut cur_branch: Option<String> = None;
-
+    let mut entries: Vec<WorktreeEntry> = Vec::new();
     for line in porcelain.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            if let Some(p) = cur_path.take() {
-                entries.push(WorktreeEntry {
-                    path: p,
-                    branch: cur_branch.take(),
-                });
+        if let Some(path) = line.strip_prefix("worktree ") {
+            entries.push(WorktreeEntry {
+                path: PathBuf::from(path),
+                head: None,
+                branch: None,
+                locked: None,
+            });
+        } else if let Some(entry) = entries.last_mut() {
+            if let Some(head) = line.strip_prefix("HEAD ") {
+                entry.head = Some(head.to_string());
+            } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                entry.branch = Some(branch.to_string());
+            } else if let Some(reason) = line.strip_prefix("locked") {
+                entry.locked = Some(reason.trim().to_string());
             }
-            continue;
         }
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            cur_path = Some(PathBuf::from(rest));
-        } else if let Some(rest) = line.strip_prefix("branch refs/heads/") {
-            cur_branch = Some(rest.to_string());
-        }
-    }
-    if let Some(p) = cur_path.take() {
-        entries.push(WorktreeEntry {
-            path: p,
-            branch: cur_branch.take(),
-        });
     }
     entries
+}
+
+fn list_worktrees(root: &Path) -> Result<Vec<WorktreeEntry>, String> {
+    run_git(root, &["worktree", "list", "--porcelain"]).map(|out| parse_porcelain_worktrees(&out))
+}
+
+/// Says why removing the worktree would lose its commit, if no branch, tag or remote has it.
+fn unsaved_commit(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, String> {
+    let head = wt.head.as_deref().ok_or("git did not list its commit")?;
+    let refs = ["refs/heads", "refs/tags", "refs/remotes"];
+    let args = ["for-each-ref", "--count=1", "--contains", head];
+    let found = run_git(root, &[&args[..], &refs].concat())?;
+    Ok(found.is_empty().then(|| {
+        format!(
+            "its commit {head} is on no branch, tag or remote; \
+             to keep it, run: git branch <name> {head}"
+        )
+    }))
+}
+
+/// The folder where git keeps its record of a worktree: index, HEAD and so on.
+fn worktree_record(root: &Path, wt: &WorktreeEntry) -> Result<PathBuf, String> {
+    let wanted = canonical(wt.path.join(".git"));
+    let records = git_common_dir(root)?.join("worktrees");
+    fs::read_dir(&records)
+        .map_err(|e| format!("failed to read {}: {e}", records.display()))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|record| {
+            // The link may be relative to the record.
+            fs::read_to_string(record.join("gitdir"))
+                .is_ok_and(|link| canonical(record.join(link.trim_end())) == wanted)
+        })
+        .ok_or_else(|| "its record was not found".to_string())
+}
+
+/// Says why git's record of a missing worktree must stay, or `None` if it holds no work.
+fn work_in_record(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, String> {
+    let record = worktree_record(root, wt)?;
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        if record
+            .join(marker)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(Some(format!("it has an unfinished operation ({marker})")));
+        }
+    }
+    let git_dir = format!("--git-dir={}", record.display());
+    let staged = ["diff-index", "--cached", "--name-only", "HEAD"];
+    if !run_git(root, &[&[git_dir.as_str()], &staged[..]].concat())?.is_empty() {
+        return Ok(Some("it has staged changes".to_string()));
+    }
+    unsaved_commit(root, wt)
+}
+
+/// The main checkout, where `.worktrees` belongs.
+fn main_worktree(root: &Path, worktrees: &[WorktreeEntry]) -> Result<PathBuf, String> {
+    let git_dir = root.join(run_git(root, &["rev-parse", "--git-dir"])?);
+    if canonical(git_dir) == canonical(git_common_dir(root)?) {
+        return Ok(root.to_path_buf());
+    }
+    let Some(first) = worktrees.first() else {
+        return Ok(root.to_path_buf());
+    };
+    // Git lists the main checkout first, but by its git folder if that is kept elsewhere.
+    // Git can find a submodule's checkout from there. A bare repository has no checkout,
+    // so its own folder is used. Otherwise the checkout is unknown: stay in this one.
+    let bare = run_git(&first.path, &["rev-parse", "--is-bare-repository"]);
+    Ok(git_root(&first.path).unwrap_or_else(|_| {
+        if bare.as_deref() == Ok("true") {
+            first.path.clone()
+        } else {
+            root.to_path_buf()
+        }
+    }))
+}
+
+/// The linked worktree that belongs to a task: the one at its usual path, or else one on
+/// its branch, which older versions could create elsewhere.
+fn find_task_worktree<'a>(
+    worktrees: &'a [WorktreeEntry],
+    path: &Path,
+    branch: &str,
+) -> Option<&'a WorktreeEntry> {
+    let path = canonical(path);
+    // The first entry is the main checkout.
+    let linked = || worktrees.iter().skip(1);
+    linked()
+        .find(|wt| canonical(&wt.path) == path)
+        .or_else(|| linked().find(|wt| wt.branch.as_deref() == Some(branch) && wt.path.exists()))
+}
+
+/// Refuses a folder in which git would work on another checkout than the folder itself, as it
+/// does when a worktree has lost its `.git` file. `wt` is git's entry for the folder, if it has one.
+fn check_folder(root: &Path, path: &Path, wt: Option<&WorktreeEntry>) -> Result<(), String> {
+    // The main checkout has no record of its own; it uses the common folder.
+    let record = wt.and_then(|wt| worktree_record(root, wt).ok());
+    let git_dir = match &record {
+        Some(record) => record.clone(),
+        None => git_common_dir(root)?,
+    };
+    let works = git_root(path).is_ok_and(|top| canonical(top) == canonical(path))
+        && run_git(path, &["rev-parse", "--absolute-git-dir"])
+            .is_ok_and(|dir| canonical(dir) == canonical(git_dir));
+    if works {
+        return Ok(());
+    }
+    // `git worktree repair <path>` would trust a wrong .git file and could take over the
+    // record of another repository's worktree. Without a path, git only uses its own records.
+    let repair = format!("git -C \"{}\" worktree repair", root.display());
+    let advice = if record.is_none() {
+        "git has no record of it either: restore its .git, or move it elsewhere, acquire again \
+         and copy back what you need"
+            .to_string()
+    } else if path.join(".git").is_dir() {
+        format!("move its .git folder out of it, then run: {repair}")
+    } else {
+        format!("to repair it, run: {repair}")
+    };
+    Err(format!(
+        "{} exists but is not a worktree of this repository: git no longer recognises it. \
+         Its files were left alone; {advice}",
+        path.display()
+    ))
+}
+
+/// Creates the task's worktree at `path`, or reuses the one it has. Returns its branch.
+fn prepare_worktree(
+    root: &Path,
+    path: &Path,
+    existing: Option<&WorktreeEntry>,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    let path_arg = path.to_string_lossy();
+    if let Some(wt) = existing {
+        match wt.locked.as_deref() {
+            Some("initializing") => {
+                return Err(format!(
+                    "git was interrupted while creating {path_arg}; if no git command is still \
+                     running there, recover with: git worktree remove -f -f \"{path_arg}\""
+                ))
+            }
+            Some(_) => return Err(format!("worktree {path_arg} is locked in git")),
+            None => {}
+        }
+        if path.exists() {
+            check_folder(root, path, existing)?;
+            return Ok(wt.branch.clone());
+        }
+        // Git still has a record of the missing folder. -f replaces that one record;
+        // `git worktree prune` would also drop those of other tasks.
+        let branch = wt.branch.as_deref().unwrap_or(branch);
+        run_git(root, &["worktree", "add", "-f", &path_arg, branch])?;
+        return Ok(Some(branch.to_string()));
+    }
+    if path.exists() {
+        return Err(format!(
+            "{path_arg} exists but is not a worktree of this repository"
+        ));
+    }
+
+    let branch_ref = format!("refs/heads/{branch}");
+    if run_git(root, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok() {
+        run_git(root, &["worktree", "add", &path_arg, branch])?;
+    } else {
+        run_git(root, &["worktree", "add", "-b", branch, &path_arg])?;
+    }
+    Ok(Some(branch.to_string()))
 }
 
 fn main() -> ExitCode {
@@ -379,7 +617,9 @@ fn main() -> ExitCode {
             stale_hours,
             cli.json,
         ),
-        Commands::Release { task } => handle_release(&root, &task, cli.json),
+        Commands::Release { task, pid, force } => {
+            handle_release(&root, &task, pid, force, cli.json)
+        }
         Commands::Status { stale_hours } => handle_status(&root, stale_hours, cli.json),
         Commands::Cleanup {
             worktree_dir,
@@ -408,6 +648,27 @@ fn main() -> ExitCode {
     }
 }
 
+/// Refuses to let a second task or a second live owner take over an active lock.
+fn check_same_task(lock: &AgentLock, task: &str, pid: Option<u32>) -> Result<(), String> {
+    if lock.name.as_deref().is_some_and(|name| name != task) {
+        return Err(format!(
+            "task '{task}' has the same short name as active task '{}'; choose another name",
+            lock.display_name()
+        ));
+    }
+    // The lock is active, so an owner it names is still running.
+    match (lock.pid, pid) {
+        (Some(owner), _) if pid != Some(owner) => {
+            Err(format!("task '{task}' is already running (pid {owner})"))
+        }
+        (None, Some(_)) => Err(format!(
+            "task '{task}' is already active and its lock has no pid; if it is finished, \
+             run: smart-worktree release --task \"{task}\""
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn handle_acquire(
     root: &Path,
     task: &str,
@@ -420,16 +681,33 @@ fn handle_acquire(
     let slug = sanitize_slug(task);
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
-    let reaped_stale_locks = reap_stale_locks(&ldir, stale_hours, false);
-    let existing_locks = read_locks(&ldir);
-    let other_active = existing_locks.iter().any(|(_, l)| l.task != slug);
+    let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, false)?;
+    let (own, others): (Vec<_>, Vec<_>) = active.into_iter().partition(|l| l.task == slug);
+    let own = own.into_iter().next();
+    if let Some(lock) = &own {
+        check_same_task(lock, task, pid)?;
+    }
+    let worktrees = list_worktrees(root)?;
+    let main_root = main_worktree(root, &worktrees)?;
+    // A task that already holds a folder keeps it, unless the folder is gone.
+    let held = own.as_ref().and_then(|lock| {
+        let path = canonical(&lock.path);
+        let usable = lock.mode == "worktree" || !force_worktree;
+        let wt = worktrees.iter().find(|wt| canonical(&wt.path) == path);
+        (usable && path.exists()).then_some((lock, wt))
+    });
 
     let porcelain = run_git(root, &["status", "--porcelain"])?;
     let is_dirty = !porcelain.is_empty();
 
-    let (use_worktree, reason) = if force_worktree {
+    let (use_worktree, reason) = if let Some((lock, _)) = held {
+        (
+            lock.mode == "worktree",
+            "task already holds this folder".to_string(),
+        )
+    } else if force_worktree {
         (true, "force_worktree flag requested".to_string())
-    } else if other_active {
+    } else if !others.is_empty() {
         (
             true,
             "another active agent lock exists in this repository".to_string(),
@@ -443,37 +721,47 @@ fn handle_acquire(
         )
     };
 
-    let (target_path, branch, mode) = if use_worktree {
-        let wt_base = root.join(worktree_dir);
-        fs::create_dir_all(&wt_base).map_err(|e| format!("failed to create worktree base: {e}"))?;
-        let wt_path = wt_base.join(&slug);
-        let branch_name = format!("agent/{slug}");
-
-        if !wt_path.exists() {
-            let wt_str = wt_path.to_string_lossy().to_string();
-            let add_new = run_git(root, &["worktree", "add", "-b", &branch_name, &wt_str]);
-            if add_new.is_err() {
-                run_git(root, &["worktree", "add", &wt_str, &branch_name])?;
-            }
-        }
-        (wt_path, Some(branch_name), "worktree".to_string())
-    } else {
-        (root.to_path_buf(), None, "in-place".to_string())
+    let mode = if use_worktree { "worktree" } else { "in-place" };
+    let task_branch = format!("agent/{slug}");
+    let default_path = main_root.join(worktree_dir).join(&slug);
+    let existing = find_task_worktree(&worktrees, &default_path, &task_branch);
+    let target_path = match held {
+        Some((lock, _)) => PathBuf::from(&lock.path),
+        None if use_worktree => existing.map_or(default_path, |wt| wt.path.clone()),
+        None => root.to_path_buf(),
+    };
+    let target = canonical(&target_path);
+    if let Some(holder) = others.iter().find(|l| canonical(&l.path) == target) {
+        return Err(format!(
+            "{} is already in use by task '{}'",
+            target_path.display(),
+            holder.display_name()
+        ));
+    }
+    if let Some((_, wt)) = held {
+        check_folder(root, &target_path, wt)?;
+    }
+    let branch = match held {
+        _ if !use_worktree => None,
+        Some((_, wt)) => wt.and_then(|wt| wt.branch.clone()),
+        None => prepare_worktree(root, &target_path, existing, &task_branch)?,
     };
 
     let lock_path = ldir.join(format!("{slug}.json"));
-    let lock = AgentLock {
-        task: slug,
-        mode: mode.clone(),
-        path: target_path.to_string_lossy().to_string(),
-        pid,
-        created_at_unix: now_unix(),
-    };
-    let lock_json = serde_json::to_string_pretty(&lock).map_err(|e| e.to_string())?;
-    fs::write(&lock_path, lock_json).map_err(|e| format!("failed to write lock file: {e}"))?;
+    write_lock(
+        &lock_path,
+        &AgentLock {
+            task: slug,
+            name: Some(task.to_string()),
+            mode: mode.to_string(),
+            path: target_path.to_string_lossy().to_string(),
+            pid: pid.or(own.as_ref().and_then(|l| l.pid)),
+            created_at_unix: now_unix(),
+        },
+    )?;
 
     let result = AcquireResult {
-        mode,
+        mode: mode.to_string(),
         reason,
         path: target_path.to_string_lossy().to_string(),
         branch,
@@ -500,12 +788,50 @@ fn handle_acquire(
     Ok(())
 }
 
-fn handle_release(root: &Path, task: &str, as_json: bool) -> Result<(), String> {
+/// Refuses to release a lock that belongs to another task or owner.
+fn check_release(lock: &AgentLock, task: &str, pid: Option<u32>) -> Result<(), String> {
+    let hint = "use --force only if that agent is gone";
+    let same_name = task == lock.task || task == lock.display_name();
+    if !same_name {
+        return Err(format!(
+            "this lock belongs to task '{}', not '{task}'; {hint}",
+            lock.display_name()
+        ));
+    }
+    match lock.pid {
+        Some(owner) if pid != Some(owner) && is_pid_alive(owner) => Err(format!(
+            "the lock of task '{task}' belongs to pid {owner}, which is still running; {hint}"
+        )),
+        None if pid.is_some() => Err(format!(
+            "the lock of task '{task}' has no pid, so release it without --pid; {hint}"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn handle_release(
+    root: &Path,
+    task: &str,
+    pid: Option<u32>,
+    force: bool,
+    as_json: bool,
+) -> Result<(), String> {
     let slug = sanitize_slug(task);
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let lock_path = ldir.join(format!("{slug}.json"));
-    let existed = lock_path.exists();
+    let existed = match read_lock(&lock_path) {
+        Ok(None) => false,
+        Ok(Some(lock)) => {
+            if !force {
+                check_release(&lock, task, pid)?;
+            }
+            true
+        }
+        // Without --pid even an unreadable lock can be released.
+        Err(e) if pid.is_some() && !force => return Err(e),
+        Err(_) => true,
+    };
     if existed {
         fs::remove_file(&lock_path).map_err(|e| format!("failed to remove lock: {e}"))?;
     }
@@ -532,7 +858,7 @@ fn handle_status(root: &Path, stale_hours: u64, as_json: bool) -> Result<(), Str
     let ldir = locks_dir(root)?;
     let now = now_unix();
     let max_age_secs = stale_hours.saturating_mul(3600);
-    let active_locks: Vec<LockStatus> = read_locks(&ldir)
+    let active_locks: Vec<LockStatus> = read_locks(&ldir)?
         .into_iter()
         .map(|(_, lock)| {
             let (pid_alive, stale) = is_lock_stale(&lock, now, max_age_secs);
@@ -600,7 +926,7 @@ fn handle_cleanup(
         let guard = guard_locks(&ldir)?;
         (ldir, Some(guard))
     };
-    let reaped_stale_locks = reap_stale_locks(&ldir, stale_hours, dry_run);
+    let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, dry_run)?;
     let base_branch = detect_base_branch(root, base);
 
     let merged_out = run_git(root, &["branch", "--merged", &base_branch]).unwrap_or_default();
@@ -614,14 +940,37 @@ fn handle_cleanup(
         })
         .collect();
 
-    let wt_porcelain = run_git(root, &["worktree", "list", "--porcelain"])?;
-    let wt_base = root.join(worktree_dir);
-    let wt_base_norm = wt_base.canonicalize().unwrap_or_else(|_| wt_base.clone());
+    let worktrees = list_worktrees(root)?;
+    let wt_base = canonical(main_worktree(root, &worktrees)?.join(worktree_dir));
+    let current = canonical(root);
+    let paths: Vec<PathBuf> = worktrees.iter().map(|wt| canonical(&wt.path)).collect();
 
     let mut items = Vec::new();
-    for wt in parse_porcelain_worktrees(&wt_porcelain) {
-        let wt_norm = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
-        if !wt_norm.starts_with(&wt_base_norm) {
+    for (wt, path) in worktrees.iter().zip(&paths) {
+        if !path.starts_with(&wt_base) {
+            continue;
+        }
+        let holder = active.iter().find(|l| canonical(&l.path).starts_with(path));
+        let in_use = if let Some(lock) = holder {
+            Some(format!("locked by active task '{}'", lock.display_name()))
+        } else if *path == current {
+            Some("current worktree".to_string())
+        } else if paths.iter().any(|p| p != path && p.starts_with(path)) {
+            Some("contains another worktree".to_string())
+        } else if wt.locked.is_some() {
+            Some("locked in git".to_string())
+        } else if !path.exists() {
+            Some("folder is missing; `smart-worktree prune` clears it if it is safe".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = in_use {
+            items.push(CleanupItem {
+                path: wt.path.to_string_lossy().to_string(),
+                branch: wt.branch.clone(),
+                action: "skipped".to_string(),
+                reason,
+            });
             continue;
         }
         let dirty = run_git(&wt.path, &["status", "--porcelain"])
@@ -630,7 +979,7 @@ fn handle_cleanup(
         if dirty {
             items.push(CleanupItem {
                 path: wt.path.to_string_lossy().to_string(),
-                branch: wt.branch,
+                branch: wt.branch.clone(),
                 action: "skipped".to_string(),
                 reason: "worktree has uncommitted changes".to_string(),
             });
@@ -646,7 +995,7 @@ fn handle_cleanup(
         if !is_merged && !all {
             items.push(CleanupItem {
                 path: wt.path.to_string_lossy().to_string(),
-                branch: wt.branch,
+                branch: wt.branch.clone(),
                 action: "skipped".to_string(),
                 reason: format!("branch is not merged into {base_branch} (use --all to remove)"),
             });
@@ -654,33 +1003,49 @@ fn handle_cleanup(
         }
 
         let wt_str = wt.path.to_string_lossy().to_string();
+        let unsaved = match wt.branch {
+            Some(_) => None,
+            None => unsaved_commit(root, wt)
+                .unwrap_or_else(|e| Some(format!("could not check its commit: {e}"))),
+        };
+        if let Some(reason) = unsaved {
+            items.push(CleanupItem {
+                path: wt_str,
+                branch: None,
+                action: "skipped".to_string(),
+                reason,
+            });
+            continue;
+        }
         if !dry_run {
-            run_git(root, &["worktree", "remove", &wt_str])?;
-            if let Some(ref b) = wt.branch {
-                if b.starts_with("agent/") {
-                    let flag = if is_merged { "-d" } else { "-D" };
-                    let _ = run_git(root, &["branch", flag, b]);
-                }
+            if let Err(reason) = run_git(root, &["worktree", "remove", &wt_str]) {
+                items.push(CleanupItem {
+                    path: wt_str,
+                    branch: wt.branch.clone(),
+                    action: "failed".to_string(),
+                    reason,
+                });
+                continue;
             }
-            if let Some(slug) = wt.path.file_name().and_then(|s| s.to_str()) {
-                let _ = fs::remove_file(ldir.join(format!("{slug}.json")));
+            if let Some(b) = wt.branch.as_deref().filter(|b| b.starts_with("agent/")) {
+                if is_merged {
+                    let _ = run_git(root, &["branch", "-d", b]);
+                }
             }
         }
 
         items.push(CleanupItem {
             path: wt_str,
-            branch: wt.branch,
+            branch: wt.branch.clone(),
             action: if dry_run { "would-remove" } else { "removed" }.to_string(),
             reason: if is_merged {
                 format!("merged into {base_branch}")
+            } else if let Some(b) = &wt.branch {
+                format!("clean worktree removed via --all; unmerged branch '{b}' kept")
             } else {
                 "clean worktree removed via --all".to_string()
             },
         });
-    }
-
-    if !dry_run {
-        let _ = run_git(root, &["worktree", "prune"]);
     }
 
     let res = CleanupResult {
@@ -699,35 +1064,85 @@ fn handle_cleanup(
         if res.items.is_empty() {
             println!("No worktrees found under {worktree_dir}.");
         } else {
-            for item in &res.items {
-                println!(
-                    "  - [{}] {} ({}) — {}",
-                    item.action,
-                    item.path,
-                    item.branch.as_deref().unwrap_or("detached"),
-                    item.reason
-                );
-            }
+            print_items(&res.items);
         }
     }
     Ok(())
 }
 
+fn print_items(items: &[CleanupItem]) {
+    for item in items {
+        println!(
+            "  - [{}] {} ({}) — {}",
+            item.action,
+            item.path,
+            item.branch.as_deref().unwrap_or("detached"),
+            item.reason
+        );
+    }
+}
+
 fn handle_prune(root: &Path, stale_hours: u64, as_json: bool) -> Result<(), String> {
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
-    let reaped = reap_stale_locks(&ldir, stale_hours, false);
-    run_git(root, &["worktree", "prune"])?;
+    let (reaped, active) = reap_stale_locks(&ldir, stale_hours, false)?;
+
+    // `git worktree prune` would clear every missing worktree, even one that is only moved
+    // or unmounted and has staged work. The first entry is the main checkout.
+    let mut items = Vec::new();
+    for wt in list_worktrees(root)?.iter().skip(1) {
+        let missing = wt.path.try_exists().map(|exists| !exists);
+        if let Ok(false) = missing {
+            continue;
+        }
+        let path = canonical(&wt.path);
+        let path_arg = wt.path.to_string_lossy().to_string();
+        let holder = active
+            .iter()
+            .find(|l| canonical(&l.path).starts_with(&path));
+        let keep = if let Some(lock) = holder {
+            Some(format!("locked by active task '{}'", lock.display_name()))
+        } else if wt.locked.is_some() {
+            Some("locked in git".to_string())
+        } else {
+            missing
+                .map_err(|e| e.to_string())
+                .and_then(|_| work_in_record(root, wt))
+                .and_then(|keep| match keep {
+                    None => run_git(root, &["worktree", "remove", &path_arg]).map(|_| None),
+                    keep => Ok(keep),
+                })
+                .unwrap_or_else(|e| Some(format!("could not check it: {e}")))
+        };
+        let force = if wt.locked.is_some() { "-f -f " } else { "" };
+        items.push(CleanupItem {
+            action: if keep.is_some() { "kept" } else { "removed" }.to_string(),
+            reason: keep.map_or_else(
+                || "folder is gone and its record held no work".to_string(),
+                |why| {
+                    format!(
+                        "{why}; to clear it anyway, run: git worktree remove {force}\"{path_arg}\""
+                    )
+                },
+            ),
+            path: path_arg,
+            branch: wt.branch.clone(),
+        });
+    }
+
     if as_json {
         println!(
             "{}",
-            serde_json::json!({ "pruned": true, "reaped_stale_locks": reaped })
+            serde_json::json!({ "pruned": true, "reaped_stale_locks": reaped, "items": items })
         );
     } else {
-        println!("Pruned stale git worktrees.");
         if !reaped.is_empty() {
             println!("Reaped stale locks: {}", reaped.join(", "));
         }
+        if items.is_empty() {
+            println!("No worktree folders are missing.");
+        }
+        print_items(&items);
     }
     Ok(())
 }
@@ -747,6 +1162,7 @@ mod tests {
     fn detects_dead_and_expired_locks() {
         let dead = AgentLock {
             task: "old".into(),
+            name: None,
             mode: "in-place".into(),
             path: "/tmp".into(),
             pid: Some(0),
@@ -758,6 +1174,7 @@ mod tests {
 
         let expired = AgentLock {
             task: "expired".into(),
+            name: None,
             mode: "in-place".into(),
             path: "/tmp".into(),
             pid: Some(std::process::id()),
