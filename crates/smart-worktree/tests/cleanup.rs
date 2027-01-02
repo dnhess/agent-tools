@@ -105,12 +105,13 @@ fn work_merged_on_the_server_counts_as_merged() {
     assert!(cleanup(&repo, &path, &[]).starts_with("skipped: it is not merged"));
 
     git(&repo.dir, &["branch", "-q", "-u", "origin/main", "main"]);
-    let only_local = cleanup(&repo, &path, &["--base", "main"]);
-    assert!(only_local.starts_with("skipped: it is not merged"));
-    assert_eq!(
-        cleanup(&repo, &path, &[]),
-        "removed: merged into origin/main"
-    );
+    for (args, action) in [
+        (&["--base", "main", "--dry-run"][..], "would-remove"),
+        (&[], "removed"),
+    ] {
+        let wanted = format!("{action}: merged into origin/main");
+        assert_eq!(cleanup(&repo, &path, args), wanted);
+    }
 }
 
 #[test]
@@ -218,10 +219,12 @@ fn changes_that_are_only_staged_are_saved() {
 }
 
 #[test]
-fn work_that_a_commit_cannot_hold_stays() {
+fn work_that_git_does_not_show_stays() {
     let repo = repo();
-    commit(&repo.dir, ".gitignore", "*.env\n");
+    fs::create_dir(repo.dir.join("sub")).unwrap();
+    commit(&repo.dir, "sub/b.txt", "b\n");
 
+    // The merge is unfinished, but leaves no changes.
     let merging = worktree(&repo, "merging", &["-b", "merging"]);
     commit(&merging, "a.txt", "theirs\n");
     git(&merging, &["switch", "-q", "--detach", "main"]);
@@ -229,26 +232,64 @@ fn work_that_a_commit_cannot_hold_stays() {
         &merging,
         &["merge", "-q", "--no-commit", "--no-ff", "merging"],
     );
+    git(&merging, &["restore", "-q", "--staged", "--worktree", "."]);
+
+    let nested = worktree(&repo, "nested", &["--detach"]);
+    git(&nested.join("sub"), &["init", "-q"]);
+
+    let mut kept = vec![
+        (merging, "it has an unfinished operation (MERGE_HEAD)"),
+        (nested, "another git repository is in sub"),
+    ];
+    for (name, flag) in [
+        ("assumed", "--assume-unchanged"),
+        ("skipped", "--skip-worktree"),
+    ] {
+        let path = worktree(&repo, name, &["--detach"]);
+        git(&path, &["update-index", flag, "a.txt"]);
+        fs::write(path.join("a.txt"), "changed\n").unwrap();
+        kept.push((path, "git is told to overlook changes in a.txt"));
+    }
+    for (path, reason) in &kept {
+        assert_eq!(git(path, &["status", "--porcelain"]), "");
+        for args in [&["--save", "--dry-run"][..], &["--save"], &[]] {
+            assert_eq!(cleanup(&repo, path, args), format!("skipped: {reason}"));
+        }
+    }
+    assert_eq!(saved(&repo), "");
+
+    // A file that a sparse checkout leaves out has the same flag, but nothing to lose.
+    let sparse = worktree(&repo, "sparse", &["--detach"]);
+    git(&sparse, &["update-index", "--skip-worktree", "a.txt"]);
+    fs::remove_file(sparse.join("a.txt")).unwrap();
+    assert_eq!(cleanup(&repo, &sparse, &[]), "removed: merged into main");
+}
+
+#[test]
+fn work_that_a_commit_cannot_hold_stays() {
+    let repo = repo();
+    fs::write(repo.dir.join(".gitattributes"), "*.data filter=strip\n").unwrap();
+    git(&repo.dir, &["add", ".gitattributes"]);
+    commit(&repo.dir, ".gitignore", "*.env\n");
+    git(&repo.dir, &["config", "filter.strip.clean", "tr -d 0-9"]);
 
     let nested = worktree(&repo, "nested", &["--detach"]);
     git(&nested, &["init", "-q", "inner"]);
     commit(&nested.join("inner"), "b.txt", "b\n");
 
-    let hidden = worktree(&repo, "hidden", &["--detach"]);
-    fs::write(hidden.join("new.txt"), "new\n").unwrap();
-    git(&hidden, &["update-index", "--assume-unchanged", "a.txt"]);
+    let filtered = worktree(&repo, "filtered", &["--detach"]);
+    fs::write(filtered.join("b.data"), "important 123\n").unwrap();
 
     let ignored = worktree(&repo, "ignored", &["--detach"]);
     fs::write(ignored.join("new.txt"), "new\n").unwrap();
     fs::write(ignored.join("keys.env"), "secret\n").unwrap();
 
     for (path, reason) in [
-        (
-            &merging,
-            "failed: it has an unfinished operation (MERGE_HEAD)",
-        ),
         (&nested, "failed: it contains another git repository"),
-        (&hidden, "failed: git is told to overlook changes"),
+        (
+            &filtered,
+            "failed: a git filter may leave out some of b.data",
+        ),
         (
             &ignored,
             "skipped: removing it would delete files that git ignores",
@@ -261,4 +302,29 @@ fn work_that_a_commit_cannot_hold_stays() {
         assert_eq!(status(), before);
     }
     assert_eq!(saved(&repo), "");
+}
+
+#[test]
+fn a_worktree_that_changes_while_it_is_saved_stays() {
+    for change in ["echo later > a.txt", "echo later > later.txt"] {
+        let repo = repo();
+        let path = worktree(&repo, "busy", &["--detach"]);
+        fs::write(path.join("a.txt"), "before\n").unwrap();
+        // Git runs this when the ref is made, as if someone saved a file at that moment.
+        let hook = repo.dir.join(".git/hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let busy = path.to_str().unwrap().replace('\\', "/");
+        let when = "[ \"$1\" = committed ]";
+        let script = format!("#!/bin/sh\n{when} && cd '{busy}' && {change}\nexit 0\n");
+        fs::write(&hook, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let result = cleanup(&repo, &path, &["--save"]);
+        let wanted = "failed: it changed while it was being saved";
+        assert!(result.starts_with(wanted), "{result}");
+        assert!(path.exists());
+    }
 }

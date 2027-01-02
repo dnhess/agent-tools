@@ -1538,10 +1538,8 @@ fn handle_cleanup(
 
     // Work merged on a server is often not in the local branch yet.
     let mut bases = vec![base_branch.clone()];
-    if base.is_none() {
-        let upstream = format!("{base_branch}@{{upstream}}");
-        bases.extend(run_git(root, &["rev-parse", "--abbrev-ref", &upstream]));
-    }
+    let upstream = format!("{base_branch}@{{upstream}}");
+    bases.extend(run_git(root, &["rev-parse", "--abbrev-ref", &upstream]));
 
     let worktrees = list_worktrees(root)?;
     let wt_base = canonical(main_worktree(root, &worktrees)?.join(worktree_dir));
@@ -1616,7 +1614,13 @@ fn handle_cleanup(
         };
         let needs_saving = save && (dirty || unsaved.is_some());
         let unsaved = unsaved.filter(|_| !save);
-        if let Some(reason) = unsaved.or_else(|| ignored_files_lost(&wt.path, &ignored)) {
+        let kept = unsaved
+            .or_else(|| ignored_files_lost(&wt.path, &ignored))
+            .or_else(|| {
+                save::work_out_of_sight(&wt.path)
+                    .unwrap_or_else(|e| Some(format!("could not check it: {e}")))
+            });
+        if let Some(reason) = kept {
             items.push(CleanupItem {
                 path: wt_str,
                 branch: wt.branch.clone(),

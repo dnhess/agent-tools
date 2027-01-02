@@ -126,6 +126,8 @@ fn a_claim_is_recorded_too() {
     records.run(&["claim", "--session", "me", "--path", "a.txt"]);
     records.run(&["claim", "--session", "me", "--path", "b.txt"]);
     assert_eq!(records.read()["task"], "session-me");
+    let repo = records.read()["repo"].as_str().unwrap().to_string();
+    assert!(!repo.starts_with(r"\\?\"), "{repo}");
 
     records.repo.git(&["switch", "-q", "--detach"]);
     fs::write(records.repo.dir.join("a.txt"), "a").unwrap();
