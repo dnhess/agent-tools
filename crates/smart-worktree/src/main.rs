@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -419,6 +420,78 @@ fn unsaved_commit(root: &Path, wt: &WorktreeEntry) -> Result<Option<String>, Str
              to keep it, run: git branch <name> {head}"
         )
     }))
+}
+
+/// Whether a worktree has uncommitted changes, and which files in it git ignores.
+fn local_files(path: &Path) -> Result<(bool, Vec<String>), String> {
+    // Untracked files are asked for by name, because git's settings can hide them.
+    let args = "status --porcelain -z --untracked-files=normal --ignored=matching";
+    let out = run_git(path, &args.split(' ').collect::<Vec<_>>())?;
+    let (ignored, changed): (Vec<&str>, Vec<&str>) = out
+        .split_terminator('\0')
+        .partition(|entry| entry.starts_with("!! "));
+    let ignored = ignored.iter().map(|entry| entry[3..].to_string());
+    Ok((!changed.is_empty(), ignored.collect()))
+}
+
+/// Whether tools fill this folder and can fill it again.
+fn is_cache(folder: &Path) -> bool {
+    let named = |name: &OsStr| name == "node_modules" || name == "__pycache__";
+    // Cargo, pytest, uv and others mark their folders this way: https://bford.info/cachedir/
+    // A link doesn't count, so it can't speak for a folder it was not made for.
+    let tag = folder.join("CACHEDIR.TAG");
+    let signature = b"Signature: 8a477f597d28d172789f06886806bc55";
+    folder.file_name().is_some_and(named)
+        || (fs::symlink_metadata(&tag).is_ok_and(|tag| tag.is_file())
+            && fs::read(&tag).is_ok_and(|text| text.starts_with(signature)))
+}
+
+/// Whether a folder holds anything but folders. One that can't be read counts as if it does.
+fn holds_files(folder: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(folder) else {
+        return true;
+    };
+    entries.any(|entry| {
+        let subfolder = entry
+            .ok()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        subfolder.is_none_or(|folder| holds_files(&folder.path()))
+    })
+}
+
+/// Whether deleting an ignored entry would lose something that tools can't make again.
+fn is_worth_keeping(worktree: &Path, entry: &str) -> bool {
+    let path = Path::new(entry);
+    // Git ends folders with a slash.
+    let is_folder = entry.ends_with('/');
+    // Git may list the files in a cache one by one, so look at the folders around them too.
+    let in_cache = path
+        .ancestors()
+        .skip(usize::from(!is_folder))
+        .take_while(|folder| !folder.as_os_str().is_empty())
+        .any(|folder| is_cache(&worktree.join(folder)));
+    !in_cache && (!is_folder || holds_files(&worktree.join(path)))
+}
+
+/// Says which ignored files would be lost with the worktree. Git deletes them without asking.
+fn ignored_files_lost(path: &Path, ignored: &[String]) -> Option<String> {
+    let lost: Vec<&str> = ignored
+        .iter()
+        .map(String::as_str)
+        .filter(|entry| is_worth_keeping(path, entry))
+        .collect();
+    let (shown, more) = lost.split_at(lost.len().min(3));
+    let more = match more.len() {
+        0 if shown.is_empty() => return None,
+        0 => String::new(),
+        count => format!(" and {count} more"),
+    };
+    Some(format!(
+        "removing it would delete files that git ignores: {}{more}; copy what you need, \
+         then run: git worktree remove \"{}\"",
+        shown.join(", "),
+        path.display()
+    ))
 }
 
 /// The folder where git keeps its record of a worktree: index, HEAD and so on.
@@ -973,9 +1046,7 @@ fn handle_cleanup(
             });
             continue;
         }
-        let dirty = run_git(&wt.path, &["status", "--porcelain"])
-            .map(|s| !s.is_empty())
-            .unwrap_or(true);
+        let (dirty, ignored) = local_files(&wt.path).unwrap_or((true, Vec::new()));
         if dirty {
             items.push(CleanupItem {
                 path: wt.path.to_string_lossy().to_string(),
@@ -1008,10 +1079,10 @@ fn handle_cleanup(
             None => unsaved_commit(root, wt)
                 .unwrap_or_else(|e| Some(format!("could not check its commit: {e}"))),
         };
-        if let Some(reason) = unsaved {
+        if let Some(reason) = unsaved.or_else(|| ignored_files_lost(&wt.path, &ignored)) {
             items.push(CleanupItem {
                 path: wt_str,
-                branch: None,
+                branch: wt.branch.clone(),
                 action: "skipped".to_string(),
                 reason,
             });

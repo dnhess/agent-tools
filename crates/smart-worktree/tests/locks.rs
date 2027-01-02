@@ -1325,3 +1325,159 @@ fn a_task_keeps_a_checkout_that_git_cannot_list() {
     let again: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(folder(&again), repo.dir.canonicalize().unwrap());
 }
+
+/// Makes git ignore these patterns in every worktree of the repository.
+fn ignore(repo: &TestRepo, patterns: &str) {
+    let info = repo.dir.join(".git").join("info");
+    fs::create_dir_all(&info).unwrap();
+    fs::write(info.join("exclude"), patterns).unwrap();
+}
+
+fn write(path: PathBuf, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn cleanup_keeps_worktrees_with_ignored_files() {
+    let repo = TestRepo::new();
+    ignore(&repo, ".env\n/notes/\n*.log\n");
+    let (one, many) = (repo.worktree("one"), repo.worktree("many"));
+    add_worktree(&repo, "agent/one", &one);
+    add_worktree(&repo, "agent/many", &many);
+    write(one.join(".env"), "KEY=1");
+    for file in [".env", "a.log", "b.log", "notes/plan.md", "src/c.log"] {
+        write(many.join(file), "work");
+    }
+
+    for args in [
+        &["cleanup", "--dry-run"][..],
+        &["cleanup"],
+        &["cleanup", "--all"],
+    ] {
+        let result = repo.json(args);
+        let action_one = action(&result, &one);
+        assert!(
+            action_one
+                .starts_with("skipped: removing it would delete files that git ignores: .env;"),
+            "{action_one}"
+        );
+        assert!(
+            action_one.contains("run: git worktree remove \""),
+            "{action_one}"
+        );
+        let action_many = action(&result, &many);
+        assert!(
+            action_many.contains(": .env, a.log, b.log and 2 more;"),
+            "{action_many}"
+        );
+    }
+    assert_eq!(fs::read_to_string(one.join(".env")).unwrap(), "KEY=1");
+    assert!(many.join("notes").join("plan.md").exists());
+}
+
+const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# made by a tool\n";
+
+#[test]
+fn cleanup_removes_worktrees_whose_ignored_files_can_be_made_again() {
+    let repo = TestRepo::new();
+    ignore(&repo, "target/\nnode_modules/\n__pycache__/\n");
+    let path = repo.worktree("built");
+    add_worktree(&repo, "agent/built", &path);
+    write(path.join("target").join("CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join("target").join("debug").join("app"), "binary");
+    write(path.join("web/node_modules/left-pad/index.js"), "code");
+    write(path.join("lib/__pycache__/a.pyc"), "bytes");
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.starts_with("removed: "), "{result}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn cleanup_knows_caches_from_the_files_inside_them() {
+    let repo = TestRepo::new();
+    ignore(&repo, "*.pyc\nnode_modules/*\nempty/\n");
+    let path = repo.worktree("built");
+    add_worktree(&repo, "agent/built", &path);
+    // Git lists the files one by one here, because no pattern names their folder.
+    write(path.join("src/__pycache__/a.pyc"), "bytes");
+    write(path.join("node_modules/left-pad/index.js"), "code");
+    write(path.join(".pytest_cache/.gitignore"), "*");
+    write(path.join(".pytest_cache/CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join(".pytest_cache/v/cache/lastfailed"), "{}");
+    fs::create_dir_all(path.join("empty").join("nested")).unwrap();
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.starts_with("removed: "), "{result}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_cache_tag_only_speaks_for_its_own_folder() {
+    let repo = TestRepo::new();
+    ignore(&repo, "CACHEDIR.TAG\n/out/\n.env\n");
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    write(path.join("CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join("out/cache/CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join("out/results.csv"), "data");
+    write(path.join(".env"), "KEY=1");
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.contains(": .env, CACHEDIR.TAG, out/;"), "{result}");
+    assert!(path.join("out").join("results.csv").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_a_cache_tag() {
+    let repo = TestRepo::new();
+    ignore(&repo, "/out/\n");
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    let real = repo.dir.join(".git").join("CACHEDIR.TAG");
+    write(real.clone(), CACHE_TAG);
+    write(path.join("out/results.csv"), "data");
+    std::os::unix::fs::symlink(real, path.join("out/CACHEDIR.TAG")).unwrap();
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.contains("files that git ignores: out/;"), "{result}");
+}
+
+#[test]
+fn cleanup_keeps_ignored_files_that_only_look_like_build_output() {
+    let repo = TestRepo::new();
+    ignore(&repo, "target\nnode_modules\n");
+    for (task, file, content) in [
+        ("untagged", "target/results.csv", "data"),
+        ("wrong-tag", "target/CACHEDIR.TAG", "my own notes"),
+        ("plain-file", "node_modules", "not a folder"),
+    ] {
+        let path = repo.worktree(task);
+        add_worktree(&repo, &format!("agent/{task}"), &path);
+        write(path.join(file), content);
+
+        let result = action(&repo.json(&["cleanup"]), &path);
+        assert!(
+            result.contains("files that git ignores"),
+            "{task}: {result}"
+        );
+        assert!(path.join(file).exists(), "{task}");
+    }
+}
+
+#[test]
+fn cleanup_sees_untracked_files_that_git_is_told_to_hide() {
+    let repo = TestRepo::new();
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    write(path.join("new.txt"), "work");
+
+    for args in [&["cleanup"][..], &["cleanup", "--all"]] {
+        let result = action(&repo.json(args), &path);
+        assert_eq!(result, "skipped: worktree has uncommitted changes");
+    }
+    assert!(path.join("new.txt").exists());
+}
