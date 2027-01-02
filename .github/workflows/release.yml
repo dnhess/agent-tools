@@ -50,7 +50,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          for bin in smart-worktree acp-router agent-mem agent-doctor agent-overnight; do
+          for bin in smart-worktree agent-hook acp-router agent-mem agent-doctor agent-overnight; do
             cp target/${{ matrix.target }}/release/$bin dist/
           done
           tar -czf agent-tools-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz -C dist .
@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          foreach ($bin in @("smart-worktree.exe","acp-router.exe","agent-mem.exe","agent-doctor.exe","agent-overnight.exe")) {
+          foreach ($bin in @("smart-worktree.exe","agent-hook.exe","acp-router.exe","agent-mem.exe","agent-doctor.exe","agent-overnight.exe")) {
             Copy-Item "target/${{ matrix.target }}/release/$bin" dist/
           }
           Compress-Archive -Path dist/* -DestinationPath agent-tools-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.zip
