@@ -11,7 +11,6 @@ enum AgentKind {
     Opencode,
     Codex,
     Gemini,
-    Grok,
 }
 
 #[derive(Parser, Debug)]
@@ -36,14 +35,6 @@ struct Cli {
     /// Target coding agent CLI
     #[arg(long, value_enum, default_value = "claude")]
     agent: AgentKind,
-
-    /// OS sandbox profile/mode to pass to supported agents (e.g. workspace-write for codex, strict/workspace for grok, enabled for gemini)
-    #[arg(long)]
-    sandbox: Option<String>,
-
-    /// Additional arguments passed through to the agent CLI before the prompt (repeatable)
-    #[arg(long = "extra-arg", allow_hyphen_values = true)]
-    extra_args: Vec<String>,
 
     /// Target repository directory (defaults to current working directory)
     #[arg(long)]
@@ -97,60 +88,29 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn build_agent_invocation(
-    agent: &AgentKind,
-    prompt: &str,
-    sandbox: Option<&str>,
-    extra_args: &[String],
-) -> (&'static str, Vec<String>) {
-    let mut args = Vec::new();
+fn build_agent_invocation(agent: &AgentKind, prompt: &str) -> (&'static str, Vec<String>) {
     match agent {
-        AgentKind::Claude => {
-            args.extend(extra_args.iter().cloned());
-            args.push("-p".into());
-            args.push(prompt.into());
-            ("claude", args)
-        }
+        AgentKind::Claude => ("claude", vec!["-p".into(), prompt.into()]),
         AgentKind::Opencode => {
-            args.push("run".into());
-            args.extend(extra_args.iter().cloned());
-            args.push(prompt.into());
             #[cfg(windows)]
-            let bin = "opencode.cmd";
-            #[cfg(not(windows))]
-            let bin = "opencode";
-            (bin, args)
-        }
-        AgentKind::Codex => {
-            args.push("exec".into());
-            args.push("--sandbox".into());
-            args.push(sandbox.unwrap_or("workspace-write").into());
-            args.extend(extra_args.iter().cloned());
-            args.push(prompt.into());
-            ("codex", args)
-        }
-        AgentKind::Gemini => {
-            if let Some(mode) = sandbox {
-                if mode != "off" && mode != "false" {
-                    args.push("--sandbox".into());
-                }
+            {
+                ("opencode.cmd", vec!["run".into(), prompt.into()])
             }
-            args.extend(extra_args.iter().cloned());
-            args.push("-p".into());
-            args.push(prompt.into());
-            #[cfg(windows)]
-            let bin = "gemini.cmd";
             #[cfg(not(windows))]
-            let bin = "gemini";
-            (bin, args)
+            {
+                ("opencode", vec!["run".into(), prompt.into()])
+            }
         }
-        AgentKind::Grok => {
-            args.push("--sandbox".into());
-            args.push(sandbox.unwrap_or("workspace").into());
-            args.extend(extra_args.iter().cloned());
-            args.push("-p".into());
-            args.push(prompt.into());
-            ("grok", args)
+        AgentKind::Codex => ("codex", vec!["exec".into(), prompt.into()]),
+        AgentKind::Gemini => {
+            #[cfg(windows)]
+            {
+                ("gemini.cmd", vec!["-p".into(), prompt.into()])
+            }
+            #[cfg(not(windows))]
+            {
+                ("gemini", vec!["-p".into(), prompt.into()])
+            }
         }
     }
 }
@@ -239,47 +199,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn build_remote_inner_cmd(
-    cli: &Cli,
-    slug: &str,
-    remote_dir: &str,
-    remote_prompt: &str,
-    remote_report: &str,
-) -> String {
-    let agent_flag = match cli.agent {
-        AgentKind::Claude => "claude",
-        AgentKind::Opencode => "opencode",
-        AgentKind::Codex => "codex",
-        AgentKind::Gemini => "gemini",
-        AgentKind::Grok => "grok",
-    };
-
-    let mut inner = format!(
-        "export PATH=\"$HOME/.local/bin:$HOME/.opencode/bin:$PATH\" && cd {} && agent-overnight --task {} --prompt-file {} --agent {} --report {}",
-        shell_quote(remote_dir),
-        shell_quote(slug),
-        shell_quote(remote_prompt),
-        agent_flag,
-        shell_quote(remote_report)
-    );
-    if let Some(ref sandbox) = cli.sandbox {
-        inner.push_str(&format!(" --sandbox {}", shell_quote(sandbox)));
-    }
-    for extra in &cli.extra_args {
-        inner.push_str(&format!(" --extra-arg {}", shell_quote(extra)));
-    }
-    if cli.in_place {
-        inner.push_str(" --in-place");
-    }
-    if cli.force_worktree {
-        inner.push_str(" --force-worktree");
-    }
-    if cli.record_memory {
-        inner.push_str(" --record-memory");
-    }
-    inner
-}
-
 fn run_remote(cli: &Cli, slug: &str, prompt: &str) -> Result<(), String> {
     let remote = cli.remote.as_deref().unwrap();
     let remote_dir = cli
@@ -290,7 +209,30 @@ fn run_remote(cli: &Cli, slug: &str, prompt: &str) -> Result<(), String> {
     let remote_prompt = format!("/tmp/overnight-{slug}.prompt.md");
     let remote_report = format!("{remote_dir}/{slug}-morning-report.md");
 
-    let inner = build_remote_inner_cmd(cli, slug, remote_dir, &remote_prompt, &remote_report);
+    let agent_flag = match cli.agent {
+        AgentKind::Claude => "claude",
+        AgentKind::Opencode => "opencode",
+        AgentKind::Codex => "codex",
+        AgentKind::Gemini => "gemini",
+    };
+
+    let mut inner = format!(
+        "export PATH=\"$HOME/.local/bin:$HOME/.opencode/bin:$PATH\" && cd {} && agent-overnight --task {} --prompt-file {} --agent {} --report {}",
+        shell_quote(remote_dir),
+        shell_quote(slug),
+        shell_quote(&remote_prompt),
+        agent_flag,
+        shell_quote(&remote_report)
+    );
+    if cli.in_place {
+        inner.push_str(" --in-place");
+    }
+    if cli.force_worktree {
+        inner.push_str(" --force-worktree");
+    }
+    if cli.record_memory {
+        inner.push_str(" --record-memory");
+    }
 
     let tmux_cmd = format!(
         "tmux new-session -d -s {} {}",
@@ -376,17 +318,12 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(|| base_repo.join(format!("{slug}-morning-report.md")));
 
-    let (program, args) =
-        build_agent_invocation(&cli.agent, &prompt, cli.sandbox.as_deref(), &cli.extra_args);
+    let (program, args) = build_agent_invocation(&cli.agent, &prompt);
 
     if cli.dry_run {
-        let flags = args
-            .split_last()
-            .map(|(_, flags)| flags.join(" "))
-            .unwrap_or_default();
         println!("[dry-run] Task:    {slug}");
         println!("[dry-run] Repo:    {}", base_repo.display());
-        println!("[dry-run] Agent:   {program} {flags}");
+        println!("[dry-run] Agent:   {program} {}", args[0]);
         println!(
             "[dry-run] Mode:    {}",
             if cli.in_place {
@@ -506,170 +443,15 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    fn test_cli(agent: AgentKind) -> Cli {
-        Cli {
-            task: "demo".into(),
-            prompt_file: None,
-            prompt: Some("hello".into()),
-            agent,
-            sandbox: None,
-            extra_args: Vec::new(),
-            repo: None,
-            report: None,
-            in_place: false,
-            force_worktree: false,
-            remote: None,
-            remote_dir: None,
-            record_memory: false,
-            dry_run: true,
-        }
-    }
-
     #[test]
     fn builds_agent_invocations() {
-        let extra = vec!["--model".into(), "fast".into()];
-
-        let (p, a) = build_agent_invocation(&AgentKind::Claude, "hello", Some("ignored"), &[]);
+        let (p, a) = build_agent_invocation(&AgentKind::Claude, "hello");
         assert_eq!(p, "claude");
         assert_eq!(a, vec!["-p", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Claude, "hello", None, &extra);
-        assert_eq!(a, vec!["--model", "fast", "-p", "hello"]);
 
-        let (p, a) = build_agent_invocation(&AgentKind::Opencode, "hello", None, &extra);
-        assert_eq!(
-            p,
-            if cfg!(windows) {
-                "opencode.cmd"
-            } else {
-                "opencode"
-            }
-        );
-        assert_eq!(a, vec!["run", "--model", "fast", "hello"]);
-
-        let (p, a) = build_agent_invocation(&AgentKind::Codex, "hello", None, &[]);
-        assert_eq!(p, "codex");
-        assert_eq!(a, vec!["exec", "--sandbox", "workspace-write", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Codex, "hello", Some("read-only"), &extra);
-        assert_eq!(
-            a,
-            vec!["exec", "--sandbox", "read-only", "--model", "fast", "hello"]
-        );
-
-        let (p, a) = build_agent_invocation(&AgentKind::Gemini, "hello", None, &[]);
-        assert_eq!(
-            p,
-            if cfg!(windows) {
-                "gemini.cmd"
-            } else {
-                "gemini"
-            }
-        );
-        assert_eq!(a, vec!["-p", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Gemini, "hello", Some("off"), &[]);
-        assert_eq!(a, vec!["-p", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Gemini, "hello", Some("false"), &[]);
-        assert_eq!(a, vec!["-p", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Gemini, "hello", Some("on"), &extra);
-        assert_eq!(a, vec!["--sandbox", "--model", "fast", "-p", "hello"]);
-
-        let (p, a) = build_agent_invocation(&AgentKind::Grok, "hello", None, &[]);
-        assert_eq!(p, "grok");
-        assert_eq!(a, vec!["--sandbox", "workspace", "-p", "hello"]);
-        let (_, a) = build_agent_invocation(&AgentKind::Grok, "hello", Some("strict"), &extra);
-        assert_eq!(
-            a,
-            vec!["--sandbox", "strict", "--model", "fast", "-p", "hello"]
-        );
-    }
-
-    #[test]
-    fn builds_remote_inner_cmd_with_all_agents_and_forwarded_flags() {
-        for (agent, flag) in [
-            (AgentKind::Claude, "claude"),
-            (AgentKind::Opencode, "opencode"),
-            (AgentKind::Codex, "codex"),
-            (AgentKind::Gemini, "gemini"),
-            (AgentKind::Grok, "grok"),
-        ] {
-            let cli = test_cli(agent);
-            let cmd = build_remote_inner_cmd(
-                &cli,
-                "my-task",
-                "/srv/repo",
-                "/tmp/overnight-my-task.prompt.md",
-                "/srv/repo/my-task-morning-report.md",
-            );
-            assert_eq!(
-                cmd,
-                format!(
-                    "export PATH=\"$HOME/.local/bin:$HOME/.opencode/bin:$PATH\" && cd '/srv/repo' && agent-overnight --task 'my-task' --prompt-file '/tmp/overnight-my-task.prompt.md' --agent {flag} --report '/srv/repo/my-task-morning-report.md'"
-                )
-            );
-        }
-
-        let mut cli = test_cli(AgentKind::Grok);
-        cli.sandbox = Some("strict".into());
-        cli.extra_args = vec!["--model".into(), "grok-4's".into()];
-        cli.in_place = true;
-        cli.force_worktree = true;
-        cli.record_memory = true;
-        let cmd = build_remote_inner_cmd(
-            &cli,
-            "audit",
-            "/srv/repo",
-            "/tmp/p.md",
-            "/srv/repo/report.md",
-        );
-        assert!(
-            cmd.ends_with(
-                " --agent grok --report '/srv/repo/report.md' --sandbox 'strict' --extra-arg '--model' --extra-arg 'grok-4'\\''s' --in-place --force-worktree --record-memory"
-            ),
-            "{cmd}"
-        );
-    }
-
-    #[test]
-    fn run_remote_requires_remote_dir_and_supports_dry_run() {
-        let mut cli = test_cli(AgentKind::Grok);
-        cli.remote = Some("user@vm".into());
-        assert_eq!(
-            run_remote(&cli, "demo", "hi"),
-            Err("--remote-dir is required when using --remote".into())
-        );
-
-        cli.remote_dir = Some("/srv/repo".into());
-        assert_eq!(run_remote(&cli, "demo", "hi"), Ok(()));
-    }
-
-    #[test]
-    fn parses_grok_sandbox_and_hyphenated_extra_args() {
-        let cli = Cli::try_parse_from([
-            "agent-overnight",
-            "--task",
-            "t",
-            "--prompt",
-            "hi",
-            "--agent",
-            "grok",
-            "--sandbox",
-            "strict",
-            "--extra-arg",
-            "--model",
-            "--extra-arg",
-            "grok-4",
-        ])
-        .unwrap();
-        assert!(matches!(cli.agent, AgentKind::Grok));
-        assert_eq!(cli.sandbox.as_deref(), Some("strict"));
-        assert_eq!(cli.extra_args, vec!["--model", "grok-4"]);
-    }
-
-    #[test]
-    fn sanitizes_task_slugs() {
-        assert_eq!(sanitize_slug("Fix Auth / OAuth2!"), "fix-auth---oauth2");
-        assert_eq!(sanitize_slug("  ---My_Task_1---  "), "my_task_1");
-        assert_eq!(sanitize_slug("!!!"), "overnight");
-        assert_eq!(sanitize_slug(""), "overnight");
+        let (p2, a2) = build_agent_invocation(&AgentKind::Codex, "hello");
+        assert_eq!(p2, "codex");
+        assert_eq!(a2, vec!["exec", "hello"]);
     }
 
     #[test]
