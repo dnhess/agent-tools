@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1013,8 +1014,13 @@ fn cleanup_all_keeps_unmerged_branches() {
 
 /// Commits in `dir` and returns the new commit.
 fn commit(dir: &Path) -> String {
-    let args = "-c user.name=T -c user.email=t@example.com -c commit.gpgsign=false \
-                commit -q --allow-empty -m work";
+    // Git gives equal commits made in the same second the same id, so number them.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let args = format!(
+        "-c user.name=T -c user.email=t@example.com -c commit.gpgsign=false \
+         commit -q --allow-empty -m work-{}",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
     git_out(dir, &args.split_whitespace().collect::<Vec<_>>());
     git_out(dir, &["rev-parse", "HEAD"])
 }
