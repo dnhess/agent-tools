@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -433,19 +434,43 @@ fn local_files(path: &Path) -> Result<(bool, Vec<String>), String> {
     Ok((!changed.is_empty(), ignored.collect()))
 }
 
-/// Whether an ignored entry is a folder that tools fill and can fill again.
-fn is_rebuildable(worktree: &Path, entry: &str) -> bool {
-    // Git ends folders with a slash.
-    let Some(folder) = entry.strip_suffix('/') else {
-        return false;
-    };
-    let folder = worktree.join(folder);
+/// Whether tools fill this folder and can fill it again.
+fn is_cache(folder: &Path) -> bool {
+    let named = |name: &OsStr| name == "node_modules" || name == "__pycache__";
     // Cargo, pytest, uv and others mark their folders this way: https://bford.info/cachedir/
-    let tag = fs::read(folder.join("CACHEDIR.TAG")).unwrap_or_default();
-    tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")
-        || folder
-            .file_name()
-            .is_some_and(|name| name == "node_modules" || name == "__pycache__")
+    // A link doesn't count, so it can't speak for a folder it was not made for.
+    let tag = folder.join("CACHEDIR.TAG");
+    let signature = b"Signature: 8a477f597d28d172789f06886806bc55";
+    folder.file_name().is_some_and(named)
+        || (fs::symlink_metadata(&tag).is_ok_and(|tag| tag.is_file())
+            && fs::read(&tag).is_ok_and(|text| text.starts_with(signature)))
+}
+
+/// Whether a folder holds anything but folders. One that can't be read counts as if it does.
+fn holds_files(folder: &Path) -> bool {
+    let Ok(mut entries) = fs::read_dir(folder) else {
+        return true;
+    };
+    entries.any(|entry| {
+        let subfolder = entry
+            .ok()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()));
+        subfolder.is_none_or(|folder| holds_files(&folder.path()))
+    })
+}
+
+/// Whether deleting an ignored entry would lose something that tools can't make again.
+fn is_worth_keeping(worktree: &Path, entry: &str) -> bool {
+    let path = Path::new(entry);
+    // Git ends folders with a slash.
+    let is_folder = entry.ends_with('/');
+    // Git may list the files in a cache one by one, so look at the folders around them too.
+    let in_cache = path
+        .ancestors()
+        .skip(usize::from(!is_folder))
+        .take_while(|folder| !folder.as_os_str().is_empty())
+        .any(|folder| is_cache(&worktree.join(folder)));
+    !in_cache && (!is_folder || holds_files(&worktree.join(path)))
 }
 
 /// Says which ignored files would be lost with the worktree. Git deletes them without asking.
@@ -453,7 +478,7 @@ fn ignored_files_lost(path: &Path, ignored: &[String]) -> Option<String> {
     let lost: Vec<&str> = ignored
         .iter()
         .map(String::as_str)
-        .filter(|entry| !is_rebuildable(path, entry))
+        .filter(|entry| is_worth_keeping(path, entry))
         .collect();
     let (shown, more) = lost.split_at(lost.len().min(3));
     let more = match more.len() {

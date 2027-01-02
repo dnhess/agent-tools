@@ -1395,6 +1395,57 @@ fn cleanup_removes_worktrees_whose_ignored_files_can_be_made_again() {
 }
 
 #[test]
+fn cleanup_knows_caches_from_the_files_inside_them() {
+    let repo = TestRepo::new();
+    ignore(&repo, "*.pyc\nnode_modules/*\nempty/\n");
+    let path = repo.worktree("built");
+    add_worktree(&repo, "agent/built", &path);
+    // Git lists the files one by one here, because no pattern names their folder.
+    write(path.join("src/__pycache__/a.pyc"), "bytes");
+    write(path.join("node_modules/left-pad/index.js"), "code");
+    write(path.join(".pytest_cache/.gitignore"), "*");
+    write(path.join(".pytest_cache/CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join(".pytest_cache/v/cache/lastfailed"), "{}");
+    fs::create_dir_all(path.join("empty").join("nested")).unwrap();
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.starts_with("removed: "), "{result}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_cache_tag_only_speaks_for_its_own_folder() {
+    let repo = TestRepo::new();
+    ignore(&repo, "CACHEDIR.TAG\n/out/\n.env\n");
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    write(path.join("CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join("out/cache/CACHEDIR.TAG"), CACHE_TAG);
+    write(path.join("out/results.csv"), "data");
+    write(path.join(".env"), "KEY=1");
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.contains(": .env, CACHEDIR.TAG, out/;"), "{result}");
+    assert!(path.join("out").join("results.csv").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_not_a_cache_tag() {
+    let repo = TestRepo::new();
+    ignore(&repo, "/out/\n");
+    let path = repo.worktree("one");
+    add_worktree(&repo, "agent/one", &path);
+    let real = repo.dir.join(".git").join("CACHEDIR.TAG");
+    write(real.clone(), CACHE_TAG);
+    write(path.join("out/results.csv"), "data");
+    std::os::unix::fs::symlink(real, path.join("out/CACHEDIR.TAG")).unwrap();
+
+    let result = action(&repo.json(&["cleanup"]), &path);
+    assert!(result.contains("files that git ignores: out/;"), "{result}");
+}
+
+#[test]
 fn cleanup_keeps_ignored_files_that_only_look_like_build_output() {
     let repo = TestRepo::new();
     ignore(&repo, "target\nnode_modules\n");
