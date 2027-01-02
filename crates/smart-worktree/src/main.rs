@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
@@ -70,9 +71,10 @@ enum Commands {
         #[arg(long, required = true)]
         session: Vec<String>,
 
-        /// The file or folder about to be edited. It doesn't have to exist yet
-        #[arg(long)]
-        path: PathBuf,
+        /// The file or folder about to be edited. It doesn't have to exist yet. If it's given
+        /// more than once, either all of their checkouts are claimed or none
+        #[arg(long, required = true)]
+        path: Vec<PathBuf>,
 
         /// PID of the agent's process; the claim ends when it exits
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
@@ -157,17 +159,27 @@ impl AgentLock {
         self.sessions.iter().any(|id| sessions.contains(id))
     }
 
-    /// The claim after an edit by the first of `sessions`, which the others started.
-    fn renewed(self, sessions: Vec<String>, pid: Option<u32>) -> Self {
-        // It goes to the first session that both edits have in common, so that it doesn't end
-        // with one of the agents which that session started.
+    /// The lock after an edit by the first of `sessions`, which the others started.
+    fn renewed(self, sessions: &[String], pid: Option<u32>) -> Self {
+        if !self.claimed {
+            return AgentLock {
+                created_at_unix: now_unix(),
+                ..self
+            };
+        }
+        // A claim goes to the first session that both edits have in common, so that it doesn't
+        // end with one of the agents which that session started.
         let shared = |id: &String| sessions.contains(id);
         let at = self.sessions.iter().position(shared).unwrap_or(0);
         let old_pid = self.pid.filter(|_| at == 0);
-        let (sessions, pid) = if self.sessions[at] == sessions[0] {
-            // If it was resumed, it has a new process and maybe another parent.
-            let running = || old_pid.filter(|pid| is_pid_alive(*pid));
-            (sessions, pid.or_else(running))
+        let is_holder = self.sessions[at] == sessions[0];
+        // The process only matters if it may have to be replaced.
+        let is_checked = !is_holder || pid.is_none();
+        let running = old_pid.filter(|pid| is_checked && is_pid_alive(*pid));
+        let (sessions, pid) = if is_holder || running != old_pid {
+            // A resumed session has a new process and maybe another parent. And an agent can
+            // outlive the session that started it.
+            (sessions.to_vec(), pid.or(running))
         } else {
             (self.sessions[at..].to_vec(), old_pid)
         };
@@ -874,11 +886,9 @@ fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Commands::Claim { session, path, pid } = cli.command {
-        let path = match cli.repo {
-            Some(repo) => repo.join(path),
-            None => path,
-        };
-        return match handle_claim(session, &path, pid) {
+        let base = cli.repo.unwrap_or_default();
+        let paths = path.iter().map(|path| base.join(path)).collect();
+        return match handle_claim(session, paths, pid) {
             Ok(None) => ExitCode::SUCCESS,
             Ok(Some(refusal)) => {
                 eprintln!("{refusal}");
@@ -969,61 +979,101 @@ fn main() -> ExitCode {
     }
 }
 
-/// Claims the checkout that `path` is in, or says why another session has it.
+/// Finds the checkout a path is in. Git's own files and those outside any repository have none.
+fn checkout_of(path: &Path) -> Option<PathBuf> {
+    let real = canonical(path);
+    if real.iter().any(|name| name == ".git") {
+        return None;
+    }
+    let mut folders = real.ancestors();
+    folders
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Claims the checkouts these paths are in, or says why another session has one of them.
 fn handle_claim(
     sessions: Vec<String>,
-    path: &Path,
+    paths: Vec<PathBuf>,
     pid: Option<u32>,
 ) -> Result<Option<String>, String> {
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let real = canonical(&path);
-    let is_gits_own = real.iter().any(|name| name == ".git");
-    if is_gits_own || !real.ancestors().any(|dir| dir.join(".git").exists()) {
-        return Ok(None);
+    // This runs before every edit, so it asks git once for each checkout and not for each file.
+    let mut folders = BTreeMap::new();
+    for path in paths {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        if let Some(checkout) = checkout_of(&path) {
+            let dir = path.ancestors().find(|dir| dir.is_dir()).unwrap_or(&path);
+            folders.entry(checkout).or_insert(dir.to_path_buf());
+        }
     }
-    let dir = path.ancestors().find(|dir| dir.is_dir()).unwrap_or(&path);
-    // One call to git for both, because this runs before every edit.
-    let args = ["rev-parse", "--show-toplevel", "--git-common-dir"];
-    let found = run_git(dir, &args)?;
-    let Some((root, common)) = found.split_once('\n') else {
-        return Err(format!("unexpected answer from git: {found}"));
-    };
-    let root = PathBuf::from(root.trim_end());
-    let ldir = dir.join(common).join("agent-locks");
-    fs::create_dir_all(&ldir).map_err(|e| format!("failed to create lock dir: {e}"))?;
-    let _guard = guard_locks(&ldir)?;
-    let checkout = canonical(&root);
-    let here = |lock: &AgentLock| canonical(&lock.path) == checkout;
-    let claim = |task: String| AgentLock {
-        name: Some(task.clone()),
-        task,
-        mode: "in-place".to_string(),
-        path: root.to_string_lossy().to_string(),
-        pid,
-        created_at_unix: now_unix(),
-        sessions: sessions.clone(),
-        claimed: true,
-    };
+    let mut checkouts = Vec::new();
+    for dir in folders.values() {
+        let args = ["rev-parse", "--show-toplevel", "--git-common-dir"];
+        let found = run_git(dir, &args)?;
+        let Some((root, common)) = found.split_once('\n') else {
+            return Err(format!("unexpected answer from git: {found}"));
+        };
+        let ldir = canonical(dir.join(common)).join("agent-locks");
+        fs::create_dir_all(&ldir).map_err(|e| format!("failed to create lock dir: {e}"))?;
+        checkouts.push((PathBuf::from(root.trim_end()), ldir));
+    }
+    // Everyone takes these in the same order, so that no two sessions wait for each other.
+    let lock_dirs: BTreeSet<_> = checkouts.iter().map(|(_, ldir)| ldir).collect();
+    let _guards: Vec<File> = lock_dirs
+        .into_iter()
+        .map(|ldir| guard_locks(ldir))
+        .collect::<Result<_, _>>()?;
+
+    let mut claims = Vec::new();
+    for (root, ldir) in &checkouts {
+        match claim_checkout(root, ldir, &sessions, pid, &claims)? {
+            Claim::Granted(file, lock) => claims.push((file, lock)),
+            Claim::Refused(reason) => return Ok(Some(reason)),
+        }
+    }
+    for (file, lock) in claims {
+        write_lock(&file, &lock)?;
+    }
+    Ok(None)
+}
+
+enum Claim {
+    /// The lock to write, and its file.
+    Granted(PathBuf, AgentLock),
+    Refused(String),
+}
+
+/// Decides whether these sessions can have a checkout. `claims` are about to be written.
+fn claim_checkout(
+    root: &Path,
+    ldir: &Path,
+    sessions: &[String],
+    pid: Option<u32>,
+    claims: &[(PathBuf, AgentLock)],
+) -> Result<Claim, String> {
+    let checkout = canonical(root);
+    // A lock without a session was taken for an agent that is started later. The first
+    // session to edit there gets a claim beside it.
+    let holds = |lock: &AgentLock| !lock.sessions.is_empty() && canonical(&lock.path) == checkout;
 
     // Most edits are by the session that already has the checkout. Looking up whether other
     // owners are still running is slow on Windows, so that waits until it matters.
-    let mine = read_locks(&ldir)?
+    let is_quick = |lock: &AgentLock| lock.claimed || lock.pid.is_none();
+    let mine = read_locks(ldir)?
         .into_iter()
-        .find(|(_, lock)| lock.claimed && here(lock) && lock.belongs_to(&sessions));
+        .find(|(_, lock)| holds(lock) && is_quick(lock) && lock.belongs_to(sessions));
     if let Some((file, lock)) = mine {
-        return write_lock(&file, &lock.renewed(sessions, pid)).map(|()| None);
+        return Ok(Claim::Granted(file, lock.renewed(sessions, pid)));
     }
 
-    let (_, active) = reap_stale_locks(&ldir, 24, false)?;
-    // A lock without a session was taken for an agent that is started later. The first
-    // session to edit there gets a claim beside it.
-    let names_session = |lock: &&AgentLock| !lock.sessions.is_empty();
-    if let Some(holder) = active.iter().filter(names_session).find(|lock| here(lock)) {
-        if holder.belongs_to(&sessions) {
-            return Ok(None);
+    let (_, active) = reap_stale_locks(ldir, 24, false)?;
+    if let Some(holder) = active.into_iter().find(holds) {
+        if holder.belongs_to(sessions) {
+            let file = ldir.join(format!("{}.json", holder.task));
+            return Ok(Claim::Granted(file, holder.renewed(sessions, pid)));
         }
         let minutes = now_unix().saturating_sub(holder.created_at_unix) / 60;
-        return Ok(Some(format!(
+        return Ok(Claim::Refused(format!(
             "another agent session is editing in {} (lock '{}', renewed {minutes} min ago). \
              Don't change files there. Get a folder of your own with: smart-worktree acquire \
              --task <short-name>, and work in the folder it prints. It starts from the last \
@@ -1037,14 +1087,26 @@ fn handle_claim(
 
     let id: String = sessions[0].chars().take(8).collect();
     let name = sanitize_slug(&format!("session-{id}"));
-    let mut free = name.clone();
+    let mut task = name.clone();
+    let mut file = ldir.join(format!("{task}.json"));
     for n in 2.. {
-        if active.iter().all(|lock| lock.task != free) {
+        if !file.exists() && claims.iter().all(|(taken, _)| *taken != file) {
             break;
         }
-        free = format!("{name}-{n}");
+        task = format!("{name}-{n}");
+        file = ldir.join(format!("{task}.json"));
     }
-    write_lock(&ldir.join(format!("{free}.json")), &claim(free)).map(|()| None)
+    let lock = AgentLock {
+        name: Some(task.clone()),
+        task,
+        mode: "in-place".to_string(),
+        path: root.to_string_lossy().to_string(),
+        pid,
+        created_at_unix: now_unix(),
+        sessions: sessions.to_vec(),
+        claimed: true,
+    };
+    Ok(Claim::Granted(file, lock))
 }
 
 fn handle_release_session(root: &Path, session: &str, as_json: bool) -> Result<(), String> {
