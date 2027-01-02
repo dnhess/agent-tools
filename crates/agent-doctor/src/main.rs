@@ -3,7 +3,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
@@ -51,6 +52,23 @@ fn run_cmd(prog: &str, args: &[&str]) -> Option<(bool, String)> {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let combined = if stdout.is_empty() { stderr } else { stdout };
     Some((out.status.success(), combined))
+}
+
+/// The output of a command that succeeds. One that waits for the network is stopped after
+/// about four seconds.
+fn output_soon(command: &mut Command) -> Option<String> {
+    let quiet = command.stdin(Stdio::null()).stderr(Stdio::null());
+    let mut child = quiet.stdout(Stdio::piped()).spawn().ok()?;
+    for _ in 0..160 {
+        if let Some(status) = child.try_wait().ok()? {
+            let out = child.wait_with_output().ok().filter(|_| status.success())?;
+            return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn run_cmd_variants(variants: &[&str], args: &[&str]) -> Option<(bool, String)> {
@@ -105,6 +123,7 @@ fn check_tools(checks: &mut Vec<CheckItem>) {
         ("claude", &["claude"], false),
         ("codex", &["codex"], false),
         ("gemini", &["gemini.cmd", "gemini"], false),
+        ("grok", &["grok.cmd", "grok"], false),
         ("rtk", &["rtk"], false),
         ("smart-worktree", &["smart-worktree"], true),
         ("acp-router", &["acp-router"], true),
@@ -219,13 +238,67 @@ fn check_graphiti(checks: &mut Vec<CheckItem>) {
     }
 }
 
+fn chezmoi_upstream_warning() -> Option<String> {
+    let Some((true, src_dir)) = run_cmd("chezmoi", &["source-path"]) else {
+        return None;
+    };
+    if src_dir.is_empty() {
+        return None;
+    }
+    if let Some((true, count_str)) = run_cmd(
+        "git",
+        &["-C", &src_dir, "rev-list", "--count", "HEAD..@{u}"],
+    ) {
+        if let Ok(behind) = count_str.parse::<usize>() {
+            if behind > 0 {
+                return Some(format!(
+                    "{behind} commit(s) behind upstream — run `chezmoi update`"
+                ));
+            }
+        }
+    }
+    // The branch it follows, which may not be the default one of its origin.
+    let branch = run_cmd("git", &["-C", &src_dir, "symbolic-ref", "HEAD"]);
+    let upstream = branch.and_then(|(_, branch)| {
+        let format = "--format=%(upstream:remotename) %(upstream:remoteref)";
+        run_cmd("git", &["-C", &src_dir, "for-each-ref", format, &branch])
+    });
+    let upstream = upstream
+        .as_ref()
+        .and_then(|(_, names)| names.split_once(' '));
+    let (remote, name) = upstream.unwrap_or(("origin", "HEAD"));
+    let remote_head = output_soon(
+        Command::new("git")
+            .args(["-C", &src_dir, "ls-remote", remote, name])
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    );
+    if let (Some((true, local)), Some(remote_out)) = (
+        run_cmd("git", &["-C", &src_dir, "rev-parse", "HEAD"]),
+        remote_head,
+    ) {
+        if let Some(remote) = remote_out.split_whitespace().next() {
+            if local != remote {
+                return Some("source repo differs from origin — run `chezmoi update`".into());
+            }
+        }
+    }
+    None
+}
+
 fn check_chezmoi(checks: &mut Vec<CheckItem>) {
     match run_cmd("chezmoi", &["status"]) {
-        Some((true, out)) if out.is_empty() => checks.push(CheckItem {
-            name: "chezmoi".into(),
-            status: "OK".into(),
-            detail: "clean (0 drifted files)".into(),
-        }),
+        Some((true, out)) if out.is_empty() => match chezmoi_upstream_warning() {
+            Some(detail) => checks.push(CheckItem {
+                name: "chezmoi".into(),
+                status: "WARN".into(),
+                detail,
+            }),
+            None => checks.push(CheckItem {
+                name: "chezmoi".into(),
+                status: "OK".into(),
+                detail: "clean (0 drifted files)".into(),
+            }),
+        },
         Some((true, out)) => {
             let count = out.lines().count();
             checks.push(CheckItem {
@@ -389,6 +462,57 @@ fn scan_workspace(scan_dir: &Path, checks: &mut Vec<CheckItem>) {
     });
 }
 
+fn check_agent_rules(repo_dir: &Path, checks: &mut Vec<CheckItem>) {
+    const REQUIRED_RULES: [&str; 2] = ["design-principles.md", "empirical-research.md"];
+    let rules_dir = home_dir().map(|h| h.join(".config").join("agent-rules"));
+    let missing: Vec<&str> = match rules_dir {
+        Some(dir) => REQUIRED_RULES
+            .into_iter()
+            .filter(|f| !dir.join(f).is_file())
+            .collect(),
+        None => REQUIRED_RULES.to_vec(),
+    };
+
+    if !missing.is_empty() {
+        checks.push(CheckItem {
+            name: "agent-rules".into(),
+            status: "WARN".into(),
+            detail: format!(
+                "missing {} in ~/.config/agent-rules/ — run interview-me",
+                missing.join(", ")
+            ),
+        });
+        return;
+    }
+
+    let repo_root = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(repo_dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+
+    let detail = match repo_root {
+        Some(root)
+            if root
+                .join("docs")
+                .join("agents")
+                .join("project-goals.md")
+                .is_file() =>
+        {
+            "global rules present; repo docs/agents/project-goals.md present"
+        }
+        Some(_) => "global rules present; repo docs/agents/project-goals.md missing",
+        None => "global rules present",
+    };
+    checks.push(CheckItem {
+        name: "agent-rules".into(),
+        status: "OK".into(),
+        detail: detail.into(),
+    });
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let repo_dir = cli
@@ -401,6 +525,7 @@ fn main() -> ExitCode {
     check_graphiti(&mut checks);
     check_chezmoi(&mut checks);
     check_github_and_repo(&repo_dir, &mut checks);
+    check_agent_rules(&repo_dir, &mut checks);
     if let Some(ref sd) = cli.scan_dir {
         scan_workspace(sd, &mut checks);
     }

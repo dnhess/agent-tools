@@ -1,6 +1,6 @@
 # agent-tools
 
-Lightweight, cross-platform Rust glue for a multi-agent AI coding workflow (**OpenCode**, **Herdr**, **Claude Code**, **Codex CLI**, and **Gemini CLI**).
+Lightweight, cross-platform Rust glue for a multi-agent AI coding workflow (**OpenCode**, **Herdr**, **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Grok CLI**).
 
 Designed to pair with a [`chezmoi`](https://www.chezmoi.io/) dotfiles repo: tagging a release (`v*`) triggers GitHub Actions to publish static binaries for Linux (`musl`), macOS (`arm64`), and Windows (`amd64`).
 
@@ -74,7 +74,7 @@ agent-mem handoff --summary "Finished API refactor; next step is running integra
 ```
 
 ### 5. `agent-doctor`
-2-second health check across installed CLIs (including `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
+2-second health check across installed CLIs (including `grok` and `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift and upstream staleness, `~/.config/agent-rules/` + repo `docs/agents/project-goals.md`, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
 
 ```sh
 agent-doctor
