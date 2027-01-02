@@ -130,27 +130,26 @@ fn claim(session: &str, cwd: &Path, files: &[String]) -> Result<Option<String>, 
             args.push(format!("--pid={pid}"));
         }
     }
-    // Files in one folder are in one checkout, so ask once for each folder.
+    // Files in one folder are in one checkout, so name each folder once.
     let folders: BTreeSet<PathBuf> = files
         .iter()
         .map(|file| cwd.join(file))
         .map(|file| file.parent().unwrap_or(&file).to_path_buf())
         .collect();
+    let mut claim = Command::new("smart-worktree");
+    claim.args(&args);
     for folder in folders {
-        let out = Command::new("smart-worktree")
-            .args(&args)
-            .arg("--path")
-            .arg(&folder)
-            .output()
-            .map_err(|e| format!("failed to run smart-worktree: {e}"))?;
-        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        match out.status.code() {
-            Some(0) => {}
-            Some(CLAIM_REFUSED) => return Ok(Some(said)),
-            _ => return Err(format!("smart-worktree claim failed: {said}")),
-        }
+        claim.arg("--path").arg(folder);
     }
-    Ok(None)
+    let out = claim
+        .output()
+        .map_err(|e| format!("failed to run smart-worktree: {e}"))?;
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    match out.status.code() {
+        Some(0) => Ok(None),
+        Some(CLAIM_REFUSED) => Ok(Some(said)),
+        _ => Err(format!("smart-worktree claim failed: {said}")),
+    }
 }
 
 fn end_session(session: &str, cwd: &Path) -> Result<(), String> {
@@ -166,13 +165,15 @@ fn end_session(session: &str, cwd: &Path) -> Result<(), String> {
     Err(format!("smart-worktree release failed: {}", said.trim()))
 }
 
-/// Whether a command sets AGENT_HOOK to off, for itself or for the ones after it.
-fn turns_off(words: &[String]) -> bool {
+/// Whether a command sets AGENT_HOOK to off, and whether that lasts for the ones after it.
+fn turns_off(words: &[String]) -> (bool, bool) {
     let before_program = |word: &&String| word.contains('=') || *word == "export" || *word == "env";
-    let mut settings = words.iter().take_while(before_program);
+    let settings: Vec<_> = words.iter().take_while(before_program).collect();
+    let is_set = settings.iter().any(|word| *word == "AGENT_HOOK=off");
     // PowerShell allows spaces around the `=`.
-    settings.any(|word| word == "AGENT_HOOK=off")
-        || words.concat().eq_ignore_ascii_case("$env:AGENT_HOOK=off")
+    let is_set_there = words.concat().eq_ignore_ascii_case("$env:AGENT_HOOK=off");
+    let lasts = is_set_there || (is_set && settings.len() == words.len());
+    (is_set, lasts)
 }
 
 /// Refuses shell commands that have a safer replacement.
@@ -182,9 +183,14 @@ fn check_command(event: &Value, cwd: &Path) -> Option<String> {
     if cwd.starts_with(std::env::temp_dir()) {
         return None;
     }
-    for words in shell::commands(command) {
-        if turns_off(&words) {
+    let tool = text(event, "tool_name");
+    for words in shell::commands(command, tool == "PowerShell") {
+        let (is_off, stays_off) = turns_off(&words);
+        if stays_off {
             return None;
+        }
+        if is_off {
+            continue;
         }
         let Some((program, args)) = shell::program(&words) else {
             continue;
@@ -192,9 +198,15 @@ fn check_command(event: &Value, cwd: &Path) -> Option<String> {
         let options = ["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
         let args = shell::subcommand(args, &options);
         let asks_for_help = args.iter().any(|arg| arg == "-h" || arg == "--help");
-        let adds = args.starts_with(&["worktree".to_string(), "add".to_string()]);
-        if program == "git" && adds && !asks_for_help {
-            let off = match text(event, "tool_name") {
+        let words: Vec<&str> = args.iter().map(String::as_str).collect();
+        let adds = match program.as_str() {
+            "git" => words.starts_with(&["worktree", "add"]),
+            // What is left of `git -C $(pwd) worktree add`, which is split at the brackets.
+            "worktree" => words.starts_with(&["add"]),
+            _ => false,
+        };
+        if adds && !asks_for_help {
+            let off = match tool {
                 "PowerShell" => "$env:AGENT_HOOK='off'; git worktree add ...",
                 _ => "AGENT_HOOK=off git worktree add ...",
             };
@@ -235,6 +247,9 @@ mod tests {
             "rtk proxy git worktree add x",
             "echo AGENT_HOOK=off; git worktree add x",
             "$env:AGENT_HOOK = 'on'; git worktree add x",
+            "AGENT_HOOK=off git worktree add x; git worktree add y",
+            "git -C $(pwd) worktree add x",
+            "echo $((1 << 2)); ((a = b << 2))\ngit worktree add x",
             "x=$(git worktree add y)",
             "if true; then git worktree add x; fi",
             "cat <<EOF\ntext\nEOF\ngit worktree add x",
@@ -246,8 +261,17 @@ mod tests {
             "& 'C:\\git\\git.exe' worktree add x",
             "& \"C:\\Program Files\\git.exe\" worktree add x",
             "git worktree `\r\n  add x",
+            "$out = git worktree add x 2>&1",
+            "ls \"C:\\\"; git worktree add x",
         ] {
             assert!(refuses("PowerShell", command), "{command}");
+        }
+        for command in [
+            "echo \"run `\"; git worktree add x`\"\"",
+            "echo `\"; echo \"; git worktree add x\"",
+            "$text = 'git worktree add x'",
+        ] {
+            assert!(!refuses("PowerShell", command), "{command}");
         }
         assert!(refuses("run_terminal_command", "git worktree add x"));
     }
@@ -265,6 +289,8 @@ mod tests {
             "# git worktree add x\nls",
             "AGENT_HOOK=off git worktree add x",
             "export AGENT_HOOK=off; git worktree add x",
+            "AGENT_HOOK=off; git worktree add x",
+            "echo worktree add x",
             "A=1 AGENT_HOOK=off git worktree add x",
             "env AGENT_HOOK=off git worktree add x",
             "$env:AGENT_HOOK = 'off'; git worktree add x",

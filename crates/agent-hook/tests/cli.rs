@@ -5,19 +5,35 @@ mod support;
 
 use serde_json::{json, Value};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use support::{smart_worktree, stderr, TestRepo};
 
 const ALLOWED: Option<i32> = Some(0);
 const NOT_CHECKED: Option<i32> = Some(1);
 const REFUSED: Option<i32> = Some(2);
 
+/// Windows looks for programs next to the hook first, where an old `smart-worktree` may be left
+/// from another build. So the hook gets a place next to the one that is tested.
+fn program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM.get_or_init(|| {
+        let built = Path::new(env!("CARGO_BIN_EXE_agent-hook"));
+        if cfg!(not(windows)) {
+            return built.into();
+        }
+        let copy = smart_worktree().with_file_name("agent-hook.exe");
+        std::fs::copy(built, &copy).unwrap();
+        copy
+    })
+}
+
 /// The hook as an agent starts it, without the variables of the agent running the tests.
 fn hook() -> Command {
     let mut path = vec![smart_worktree().parent().unwrap().to_path_buf()];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let mut hook = Command::new(env!("CARGO_BIN_EXE_agent-hook"));
+    let mut hook = Command::new(program());
     hook.env("PATH", std::env::join_paths(path).unwrap())
         .env_remove("AGENT_HOOK")
         .env_remove("CLAUDE_CODE_SESSION_ID")
@@ -122,6 +138,28 @@ fn a_patch_is_checked_in_every_checkout_it_touches() {
         json!({ "command": patch }),
     );
     assert_eq!(send(hook(), &patch).status.code(), REFUSED);
+    // The patch wasn't applied, so its session has nothing here.
+    let third = edit("third", &repo, &repo.dir.join("a.txt"));
+    assert_eq!(third.status.code(), ALLOWED);
+}
+
+#[test]
+fn a_large_patch_is_checked_in_time() {
+    let repo = TestRepo::new();
+    let files: String = (0..150)
+        .map(|n| format!("*** Add File: {n}/a.txt\n+a\n"))
+        .collect();
+    let patch = event(
+        "first",
+        &repo.dir,
+        "apply_patch",
+        json!({ "command": files }),
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(send(hook(), &patch).status.code(), ALLOWED);
+    // One call for each folder would take over 20 seconds here, and the agents wait for 10.
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert_eq!(locks(&repo), 1);
 }
 
 #[test]

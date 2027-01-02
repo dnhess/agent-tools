@@ -4,12 +4,13 @@
 //! `"$(...)"` or `bash -c "..."` is not seen. Text that only mentions a command must not be
 //! taken for one, so quotes, comments and here-documents are followed closely.
 //!
-//! An agent's tool doesn't always say which shell it uses, so this reads Bash and PowerShell
-//! alike.
+//! Only some agents say that their shell is PowerShell, so the parts of it that Bash doesn't
+//! have are always read.
 
 /// Splits shell text into simple commands, each a list of words without their quotes.
-pub fn commands(text: &str) -> Vec<Vec<String>> {
+pub fn commands(text: &str, is_powershell: bool) -> Vec<Vec<String>> {
     let mut parser = Parser {
+        escape: if is_powershell { '`' } else { '\\' },
         rest: text,
         word: None,
         words: Vec::new(),
@@ -21,12 +22,14 @@ pub fn commands(text: &str) -> Vec<Vec<String>> {
 }
 
 struct Parser<'a> {
+    escape: char,
     rest: &'a str,
     word: Option<String>,
     words: Vec<String>,
     commands: Vec<Vec<String>>,
-    /// End markers of the here-documents that start after this line.
-    documents: Vec<String>,
+    /// End markers of the here-documents that start after this line, and whether there may be
+    /// tabs before them.
+    documents: Vec<(String, bool)>,
 }
 
 impl Parser<'_> {
@@ -40,7 +43,7 @@ impl Parser<'_> {
             match c {
                 '\'' => self.quoted('\''),
                 '"' => self.quoted('"'),
-                '\\' => self.escaped(),
+                c if c == self.escape => self.escaped(),
                 '#' if !started => self.skip_line(),
                 // PowerShell's comments and line breaks. Bash has no space before a closing `.
                 '<' if self.rest.starts_with('#') => {
@@ -53,6 +56,7 @@ impl Parser<'_> {
                     self.end_command();
                     self.skip_documents();
                 }
+                '(' if self.skip_arithmetic() => {}
                 ';' | '&' | '|' | '(' | ')' | '`' => self.end_command(),
                 c if c.is_whitespace() => self.end_word(),
                 c => self.word.get_or_insert_with(String::new).push(c),
@@ -78,7 +82,10 @@ impl Parser<'_> {
         while let Some((at, c)) = chars.next() {
             match c {
                 // Before anything else it is just a character, as in "C:\git\git.exe".
-                '\\' if quote == '"' && self.rest[at + 1..].starts_with(['"', '\\', '$', '`']) => {
+                c if c == self.escape
+                    && quote == '"'
+                    && self.rest[at + 1..].starts_with(['"', '\\', '$', '`']) =>
+                {
                     word.extend(chars.next().map(|(_, c)| c));
                 }
                 c if c == quote => {
@@ -109,6 +116,14 @@ impl Parser<'_> {
         self.rest = &self.rest[end..];
     }
 
+    /// Skips `((1 << 2))`, which has no here-document in it.
+    fn skip_arithmetic(&mut self) -> bool {
+        let line = self.rest.lines().next().unwrap_or_default();
+        let end = line.find("))").filter(|_| line.starts_with('('));
+        self.rest = &self.rest[end.map_or(0, |at| at + 2)..];
+        end.is_some()
+    }
+
     /// Skips PowerShell's @'...'@ and @"..."@, which end at the start of a line.
     fn skip_here_string(&mut self) -> bool {
         for (start, end) in [("@'", "\n'@"), ("@\"", "\n\"@")] {
@@ -127,8 +142,9 @@ impl Parser<'_> {
     /// Notes the end marker of a here-document. Its text starts on the next line.
     fn here_document(&mut self) {
         self.end_word();
-        let rest = self.rest[1..].trim_start_matches('-');
-        let rest = rest.trim_start_matches([' ', '\t']);
+        let rest = &self.rest[1..];
+        let may_have_tabs = rest.starts_with('-');
+        let rest = rest.trim_start_matches(['-', ' ', '\t']);
         let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'));
         let (marker, rest) = match quote {
             Some(quote) => rest[1..].split_once(quote).unwrap_or((&rest[1..], "")),
@@ -140,16 +156,17 @@ impl Parser<'_> {
         let marker = marker.trim_start_matches('\\').to_string();
         self.rest = rest;
         if !marker.is_empty() {
-            self.documents.push(marker);
+            self.documents.push((marker, may_have_tabs));
         }
     }
 
     fn skip_documents(&mut self) {
-        for marker in std::mem::take(&mut self.documents) {
+        for (marker, may_have_tabs) in std::mem::take(&mut self.documents) {
             while !self.rest.is_empty() {
                 let (line, rest) = self.rest.split_once('\n').unwrap_or((self.rest, ""));
                 self.rest = rest;
-                if line.trim_start_matches('\t').trim_end_matches('\r') == marker {
+                let line = line.trim_end_matches('\r');
+                if line == marker || (may_have_tabs && line.trim_start_matches('\t') == marker) {
                     break;
                 }
             }
@@ -166,7 +183,10 @@ const WRAPPERS: [&str; 16] = [
 /// The program a simple command runs and its arguments, without variables and wrappers.
 pub fn program(words: &[String]) -> Option<(String, &[String])> {
     let mut wrapped = false;
-    for (at, word) in words.iter().enumerate() {
+    // PowerShell's `$out = git log`.
+    let is_assignment = words[0].starts_with('$') && words.get(1).is_some_and(|word| word == "=");
+    let start = if is_assignment { 2 } else { 0 };
+    for (at, word) in words.iter().enumerate().skip(start) {
         let is_variable = word.split_once('=').is_some_and(|(name, _)| {
             !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         });
@@ -201,7 +221,8 @@ mod tests {
     use super::*;
 
     fn joined(text: &str) -> Vec<String> {
-        commands(text).iter().map(|words| words.join("|")).collect()
+        let found = commands(text, false);
+        found.iter().map(|words| words.join("|")).collect()
     }
 
     #[test]
@@ -235,6 +256,9 @@ mod tests {
         for (text, wanted) in [
             ("cat <<'EOF' > f\ngit x\nEOF\nb", &["cat|>|f", "b"][..]),
             ("cat <<-EOF\n\tgit x\n\tEOF\nb", &["cat", "b"]),
+            ("cat <<EOF\n\tEOF\ngit x\nEOF\nb", &["cat", "b"]),
+            ("a $((1 << 2)) 3\nb", &["a|$|3", "b"]),
+            ("((a; b) )", &["a", "b"]),
             ("cat << \"A B\"\ngit x\nA B\nb", &["cat", "b"]),
             ("cat <<\\EOF\ngit x\nEOF\nb", &["cat", "b"]),
             ("cat <<'EOF\ngit x", &["cat"]),
@@ -263,9 +287,13 @@ mod tests {
             ("echo git log", Some(("echo", 2))),
             ("2fast git", Some(("2fast", 1))),
             ("--x=1 git", Some(("--x=1", 1))),
+            ("$out = rtk git log", Some(("git", 1))),
+            ("$git log", Some(("$git", 1))),
+            ("$a =", None),
+            ("x = git", Some(("x", 2))),
             ("A=1", None),
         ] {
-            let words = commands(text).remove(0);
+            let words = commands(text, false).remove(0);
             let found = program(&words).map(|(name, args)| (name, args.len()));
             assert_eq!(found, wanted.map(|(n, a)| (n.to_string(), a)), "{text}");
         }
