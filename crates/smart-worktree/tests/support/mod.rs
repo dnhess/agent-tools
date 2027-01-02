@@ -88,6 +88,9 @@ impl TestRepo {
         Command::new(smart_worktree())
             .args(args)
             .current_dir(dir)
+            // The tests may themselves be run by an agent.
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
             .output()
             .unwrap()
     }

@@ -63,11 +63,30 @@ enum Commands {
         #[arg(long, default_value_t = 24)]
         stale_hours: u64,
     },
+    /// Claim the checkout a file is in for an agent session, before the session edits it.
+    /// Exits with code 3 if another session is editing there
+    Claim {
+        /// Id of the session; give it again for each session that started this one
+        #[arg(long, required = true)]
+        session: Vec<String>,
+
+        /// The file or folder about to be edited. It doesn't have to exist yet
+        #[arg(long)]
+        path: PathBuf,
+
+        /// PID of the agent's process; the claim ends when it exits
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        pid: Option<u32>,
+    },
     /// Release an active agent lock for a task
     Release {
         /// Short task name / slug to release
-        #[arg(long)]
-        task: String,
+        #[arg(long, required_unless_present = "session")]
+        task: Option<String>,
+
+        /// Release what this session claimed by editing, but not the tasks it acquired
+        #[arg(long, conflicts_with_all = ["task", "pid", "force"])]
+        session: Option<String>,
 
         /// PID that owns the lock, if it was acquired with one
         #[arg(long)]
@@ -123,10 +142,21 @@ struct AgentLock {
     path: String,
     /// Long-lived owner; `None` means the lock lasts until release or expiry.
     pid: Option<u32>,
+    /// When the lock was taken or last renewed.
     created_at_unix: u64,
+    /// The agent session that holds the lock, then any that started it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<String>,
+    /// Taken by `claim` because the session edited a file, not for a named task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claimed: bool,
 }
 
 impl AgentLock {
+    fn belongs_to(&self, sessions: &[String]) -> bool {
+        self.sessions.iter().any(|id| sessions.contains(id))
+    }
+
     fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.task)
     }
@@ -382,8 +412,29 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// How long a session keeps a checkout after its last edit there.
+const CLAIM_SECS: u64 = 30 * 60;
+
+/// Exit code of `claim` when another session is editing. An error exits with 1, and an older
+/// version that doesn't know the command with 2.
+const CLAIM_REFUSED: u8 = 3;
+
+/// The agent sessions this command was run from, by the ids agents give their shells.
+fn own_sessions() -> Vec<String> {
+    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
 fn is_lock_stale(lock: &AgentLock, now: u64, max_age_secs: u64) -> (Option<bool>, bool) {
     let alive = lock.pid.map(is_pid_alive);
+    let max_age_secs = if lock.claimed {
+        CLAIM_SECS
+    } else {
+        max_age_secs
+    };
     let expired = max_age_secs > 0 && now.saturating_sub(lock.created_at_unix) > max_age_secs;
     (alive, alive == Some(false) || expired)
 }
@@ -796,6 +847,19 @@ fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Commands::Claim { session, path, pid } = cli.command {
+        return match handle_claim(session, &path, pid) {
+            Ok(None) => ExitCode::SUCCESS,
+            Ok(Some(refusal)) => {
+                eprintln!("{refusal}");
+                ExitCode::from(CLAIM_REFUSED)
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let start_dir = match cli.repo {
         Some(p) => p,
         None => match std::env::current_dir() {
@@ -839,9 +903,14 @@ fn main() -> ExitCode {
             stale_hours,
             cli.json,
         ),
-        Commands::Release { task, pid, force } => {
-            handle_release(&root, &task, pid, force, cli.json)
-        }
+        Commands::Claim { .. } => unreachable!("handled before the repository is looked up"),
+        Commands::Release {
+            session: Some(session),
+            ..
+        } => handle_release_session(&root, &session, cli.json),
+        Commands::Release {
+            task, pid, force, ..
+        } => handle_release(&root, &task.unwrap_or_default(), pid, force, cli.json),
         Commands::Status { stale_hours } => handle_status(&root, stale_hours, cli.json),
         Commands::Cleanup {
             worktree_dir,
@@ -868,6 +937,108 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Claims the checkout that `path` is in, or says why another session has it.
+fn handle_claim(
+    sessions: Vec<String>,
+    path: &Path,
+    pid: Option<u32>,
+) -> Result<Option<String>, String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let Some(dir) = path.ancestors().find(|dir| dir.is_dir()) else {
+        return Ok(None);
+    };
+    // One call to git for both, because this runs before every edit.
+    let args = ["rev-parse", "--show-toplevel", "--git-common-dir"];
+    let Ok(found) = run_git(dir, &args) else {
+        return Ok(None);
+    };
+    let Some((root, common)) = found.split_once('\n') else {
+        return Err(format!("unexpected answer from git: {found}"));
+    };
+    let root = PathBuf::from(root.trim_end());
+    let ldir = dir.join(common).join("agent-locks");
+    fs::create_dir_all(&ldir).map_err(|e| format!("failed to create lock dir: {e}"))?;
+    let _guard = guard_locks(&ldir)?;
+    let checkout = canonical(&root);
+    let here = |lock: &AgentLock| canonical(&lock.path) == checkout;
+    let claim = |task: String| AgentLock {
+        name: Some(task.clone()),
+        task,
+        mode: "in-place".to_string(),
+        path: root.to_string_lossy().to_string(),
+        pid,
+        created_at_unix: now_unix(),
+        sessions: sessions.clone(),
+        claimed: true,
+    };
+
+    // Most edits are by the session that already has the checkout. Looking up whether other
+    // owners are still running is slow on Windows, so that waits until it matters.
+    let mine = read_locks(&ldir)?
+        .into_iter()
+        .find(|(_, lock)| lock.claimed && here(lock) && lock.belongs_to(&sessions));
+    if let Some((file, lock)) = mine {
+        // A resumed session has a new process. An agent it started must not replace that.
+        let resumed = lock.sessions.first() == sessions.first();
+        let renewed = AgentLock {
+            pid: if resumed { pid } else { lock.pid },
+            created_at_unix: now_unix(),
+            ..lock
+        };
+        return write_lock(&file, &renewed).map(|()| None);
+    }
+
+    let (_, active) = reap_stale_locks(&ldir, 24, false)?;
+    if let Some(holder) = active.iter().find(|lock| here(lock)) {
+        // A lock without a session was taken for an agent that is started later.
+        if holder.sessions.is_empty() || holder.belongs_to(&sessions) {
+            return Ok(None);
+        }
+        let minutes = now_unix().saturating_sub(holder.created_at_unix) / 60;
+        return Ok(Some(format!(
+            "another agent session is editing in {} (lock '{}', renewed {minutes} min ago). \
+             Don't change files there. Get a folder of your own with: smart-worktree acquire \
+             --task <short-name>, and work in the folder it prints. It starts from the last \
+             commit, without the other session's unfinished changes. Only if the user says that \
+             session is done, free this folder with: smart-worktree release --task {}",
+            root.display(),
+            holder.display_name(),
+            holder.task
+        )));
+    }
+
+    let id: String = sessions[0].chars().take(8).collect();
+    let name = sanitize_slug(&format!("session-{id}"));
+    let mut free = name.clone();
+    for n in 2.. {
+        if active.iter().all(|lock| lock.task != free) {
+            break;
+        }
+        free = format!("{name}-{n}");
+    }
+    write_lock(&ldir.join(format!("{free}.json")), &claim(free)).map(|()| None)
+}
+
+fn handle_release_session(root: &Path, session: &str, as_json: bool) -> Result<(), String> {
+    let ldir = locks_dir(root)?;
+    let _guard = guard_locks(&ldir)?;
+    let mut released = Vec::new();
+    for (file, lock) in read_locks(&ldir)? {
+        // The first id is the holder's; a session that it started may end earlier.
+        if lock.claimed && lock.sessions.first().is_some_and(|id| id == session) {
+            fs::remove_file(&file)
+                .map_err(|e| format!("failed to remove lock {}: {e}", file.display()))?;
+            released.push(lock.task);
+        }
+    }
+    if as_json {
+        println!("{}", serde_json::json!({ "released": released }));
+    } else {
+        println!("Released {} claimed folder(s).", released.len());
+    }
+    Ok(())
 }
 
 /// Refuses to let a second task or a second live owner take over an active lock.
@@ -905,6 +1076,11 @@ fn handle_acquire(
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, false)?;
+    let sessions = own_sessions();
+    // What this session claimed by editing is no reason to send it elsewhere.
+    let (claims, active): (Vec<_>, Vec<_>) = active
+        .into_iter()
+        .partition(|l| l.claimed && l.belongs_to(&sessions));
     let (own, others): (Vec<_>, Vec<_>) = active.into_iter().partition(|l| l.task == slug);
     let own = own.into_iter().next();
     if let Some(lock) = &own {
@@ -988,8 +1164,16 @@ fn handle_acquire(
             path: target_path.to_string_lossy().to_string(),
             pid: pid.or(own.as_ref().and_then(|l| l.pid)),
             created_at_unix: now_unix(),
+            sessions,
+            claimed: false,
         },
     )?;
+    // The task's lock takes the place of a claim on the same folder.
+    for claim in claims.iter().filter(|l| canonical(&l.path) == target) {
+        let file = ldir.join(format!("{}.json", claim.task));
+        fs::remove_file(&file)
+            .map_err(|e| format!("failed to remove lock {}: {e}", file.display()))?;
+    }
 
     let result = AcquireResult {
         mode: mode.to_string(),
@@ -1400,6 +1584,8 @@ mod tests {
             path: "/tmp".into(),
             pid: Some(0),
             created_at_unix: now_unix(),
+            sessions: Vec::new(),
+            claimed: false,
         };
         let (alive, stale) = is_lock_stale(&dead, now_unix(), 3600);
         assert_eq!(alive, Some(false));
@@ -1412,6 +1598,8 @@ mod tests {
             path: "/tmp".into(),
             pid: Some(std::process::id()),
             created_at_unix: 100,
+            sessions: Vec::new(),
+            claimed: false,
         };
         let (alive2, stale2) = is_lock_stale(&expired, now_unix(), 3600);
         assert_eq!(alive2, Some(true));
