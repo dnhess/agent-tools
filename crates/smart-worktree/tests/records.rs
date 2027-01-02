@@ -22,12 +22,17 @@ impl Records {
 
     /// Runs `smart-worktree` from the shell of a Claude session.
     fn run(&self, args: &[&str]) -> Output {
+        self.run_as(&[("CLAUDE_CODE_SESSION_ID", "me")], args)
+    }
+
+    fn run_as(&self, variables: &[(&str, &str)], args: &[&str]) -> Output {
         let out = Command::new(smart_worktree())
             .args(args)
             .current_dir(&self.repo.dir)
-            .env("AGENT_RUNS_DIR", &self.dir)
-            .env("CLAUDE_CODE_SESSION_ID", "me")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
             .env_remove("CODEX_THREAD_ID")
+            .env("AGENT_RUNS_DIR", &self.dir)
+            .envs(variables.iter().copied())
             .output()
             .unwrap();
         assert!(out.status.success(), "{args:?}: {}", stderr(&out));
@@ -91,7 +96,8 @@ fn a_task_is_recorded_from_start_to_end() {
         records.repo.dir.canonicalize().unwrap()
     );
     let wanted = json!({
-        "repo": null, "task": "Fix Auth", "agent": "claude", "sessions": ["me"], "folder": null,
+        "repo": null, "task": "Fix Auth", "folder": null,
+        "sessions": [{"id": "me", "agent": "claude"}],
         "start": {"at_unix": null, "commit": first, "branch": "fix/auth"},
     });
     assert_eq!(record, wanted);
@@ -120,7 +126,6 @@ fn a_claim_is_recorded_too() {
     records.run(&["claim", "--session", "me", "--path", "a.txt"]);
     records.run(&["claim", "--session", "me", "--path", "b.txt"]);
     assert_eq!(records.read()["task"], "session-me");
-    assert_eq!(records.read()["agent"], "claude");
 
     records.repo.git(&["switch", "-q", "--detach"]);
     fs::write(records.repo.dir.join("a.txt"), "a").unwrap();
@@ -128,11 +133,113 @@ fn a_claim_is_recorded_too() {
     let end = &records.read()["end"];
     assert_eq!(end["branch"], Value::Null);
     assert_eq!(end["uncommitted"], true);
+}
 
-    // Another agent's session, which this shell knows nothing about.
+#[test]
+fn everyone_who_took_part_is_recorded() {
+    let records = Records::new();
+    let claude = ("CLAUDE_CODE_SESSION_ID", "c");
+    let codex = ("CODEX_THREAD_ID", "x");
+    let claim = |variables: &[_], sessions: &[&str]| {
+        let mut args = vec!["claim", "--path", "a.txt"];
+        args.extend(sessions.iter().flat_map(|id| ["--session", id]));
+        records.run_as(variables, &args);
+    };
+    let sessions = || records.read()["sessions"].clone();
+    let (c, x) = (
+        json!({"id": "c", "agent": "claude"}),
+        json!({"id": "x", "agent": "codex"}),
+    );
+    // Codex, started by Claude, edits first. Claude only counts once it edits too.
+    claim(&[claude, codex], &["x", "c"]);
+    assert_eq!(sessions(), json!([x]));
+    for _ in 0..2 {
+        claim(&[claude], &["c"]);
+        assert_eq!(sessions(), json!([x, c]));
+    }
+    // This shell doesn't say which agent it belongs to.
+    claim(&[claude], &["other", "c"]);
+    let other = json!({"id": "other", "agent": null});
+    assert_eq!(sessions(), json!([x, c, other]));
+    records.run(&["release", "--session", "c"]);
+    assert_eq!(sessions(), json!([x, c, other]));
+
     fs::remove_file(&records.files()[0]).unwrap();
-    records.run(&["claim", "--session", "other", "--path", "a.txt"]);
-    assert_eq!(records.read()["agent"], Value::Null);
+    records.run_as(&[], &["acquire", "--task", "fix"]);
+    assert_eq!(sessions(), json!([]));
+    records.run_as(&[codex], &["acquire", "--task", "fix"]);
+    assert_eq!(sessions(), json!([x]));
+}
+
+#[test]
+fn a_task_that_moves_gets_another_record() {
+    let records = Records::new();
+    records.run(&["acquire", "--task", "fix"]);
+    let first = records.files().remove(0);
+    fs::write(records.repo.dir.join("a.txt"), "a").unwrap();
+    records.run(&["acquire", "--task", "fix", "--force-worktree"]);
+
+    let read = |file: &Path| -> Value {
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    };
+    assert_eq!(read(&first)["end"]["uncommitted"], true);
+    let second = records.files().into_iter().find(|file| *file != first);
+    let second = read(&second.unwrap());
+    assert_eq!(second["start"]["branch"], "agent/fix");
+    assert_eq!(second["end"], Value::Null);
+}
+
+#[test]
+fn repositories_with_the_same_name_have_their_own_records() {
+    let records = Records::new();
+    let inside = records.repo.dir.join("repos");
+    let repos = ["a", "b", "c"].map(|dir| inside.join(dir).join("same"));
+    let mut args = vec!["claim", "--session", "me"];
+    for repo in &repos {
+        let repo = repo.to_str().unwrap();
+        records.repo.git(&["clone", "-q", ".", repo]);
+        args.extend(["--path", repo]);
+    }
+    // They all start at the same time.
+    records.run(&args);
+    assert_eq!(records.files().len(), 3);
+}
+
+#[test]
+fn the_state_is_that_of_the_checkout_itself() {
+    let records = Records::new();
+    let repo = &records.repo;
+    repo.git(&["switch", "-q", "-c", "(draft)"]);
+    repo.git(&["config", "status.showUntrackedFiles", "no"]);
+    records.run(&["claim", "--session", "me", "--path", "a.txt"]);
+    fs::write(repo.dir.join("a.txt"), "a").unwrap();
+    records.run(&["release", "--session", "me"]);
+    let record = records.read();
+    assert_eq!(record["start"]["branch"], "(draft)");
+    assert_eq!(record["end"]["uncommitted"], true);
+
+    // Git would answer for the checkout around a worktree that lost its `.git` file.
+    fs::remove_file(&records.files()[0]).unwrap();
+    records.run(&["acquire", "--task", "broken", "--force-worktree"]);
+    fs::remove_file(repo.worktree("broken").join(".git")).unwrap();
+    records.run(&["release", "--task", "broken"]);
+    let end = &records.read()["end"];
+    assert_eq!(end["branch"], Value::Null);
+    assert_eq!(end["uncommitted"], Value::Null);
+}
+
+#[test]
+fn a_relative_folder_for_records_is_found_from_anywhere() {
+    let records = Records::new();
+    let relative = [("AGENT_RUNS_DIR", ".git/records")];
+    records.run_as(&relative, &["acquire", "--task", "fix"]);
+    let repo = records.repo.dir.to_str().unwrap();
+    let out = records.repo.run_in(
+        &std::env::temp_dir(),
+        &["--repo", repo, "release", "--task", "fix"],
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(records.read()["end"]["expired"], false);
 }
 
 #[test]
@@ -222,10 +329,6 @@ fn only_temporary_repositories_have_no_record() {
     let file = fs::read_dir(&records).unwrap().next().unwrap().unwrap();
     let name = file.file_name().into_string().unwrap();
     assert!(name.ends_with("-real-work.json"), "{name}");
-    // Nobody knows which agent this was for.
-    let record: Value = serde_json::from_str(&fs::read_to_string(file.path()).unwrap()).unwrap();
-    assert_eq!(record["agent"], Value::Null);
-    assert_eq!(record["sessions"], json!([]));
 }
 
 #[test]

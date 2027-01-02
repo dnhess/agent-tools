@@ -1043,8 +1043,11 @@ fn handle_claim(
         }
     }
     for (file, mut lock) in claims {
-        if !file.exists() {
-            record::start(&mut lock, file.parent().unwrap_or(&file));
+        // The first session is the one that edits. It may not be the one that holds the lock.
+        if file.exists() {
+            record::join(&lock, &sessions[..1]);
+        } else {
+            record::start(&mut lock, file.parent().unwrap_or(&file), &sessions[..1]);
         }
         write_lock(&file, &lock)?;
     }
@@ -1281,7 +1284,12 @@ fn handle_acquire(
     }
 
     let lock_path = ldir.join(format!("{slug}.json"));
-    let is_new = own.is_none();
+    let here = |lock: &&AgentLock| canonical(&lock.path) == target;
+    let is_new = own.as_ref().filter(here).is_none();
+    if let Some(moved) = own.as_ref().filter(|_| is_new) {
+        record::end(moved, false);
+    }
+    let workers = sessions.clone();
     let mut lock = AgentLock {
         task: slug,
         name: Some(task.to_string()),
@@ -1297,7 +1305,9 @@ fn handle_acquire(
         claimed: false,
     };
     if is_new {
-        record::start(&mut lock, &ldir);
+        record::start(&mut lock, &ldir, &workers);
+    } else {
+        record::join(&lock, &workers);
     }
     write_lock(&lock_path, &lock)?;
     // The task's lock takes the place of a claim on the same folder.

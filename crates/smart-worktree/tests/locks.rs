@@ -741,6 +741,9 @@ fn mutating_commands_wait_for_the_guard_and_never_delete_it() {
         let mut child = Command::new(smart_worktree())
             .args(args)
             .current_dir(&repo.dir)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("AGENT_RUNS_DIR")
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
