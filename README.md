@@ -11,6 +11,8 @@ Deterministic opt-in git worktree manager (**in-place by default, `.worktrees/<s
 
 ```sh
 smart-worktree acquire --task fix-auth --json
+smart-worktree acquire --task fix-auth --branch fix/auth --from origin/main
+smart-worktree acquire --task review-42 --detach --from <commit>
 smart-worktree status
 smart-worktree release --task fix-auth
 smart-worktree cleanup --dry-run
@@ -19,6 +21,8 @@ smart-worktree prune
 
 `acquire` takes a lock that lasts until `release`, or until it is older than `--stale-hours` (24 by default, 0 for never). A long-lived caller can also pass its own process id with `--pid <PID>`, and the lock is then freed as soon as that process exits. `acp-router` and `agent-overnight` do this. Don't pass the id of a short-lived shell: the lock would be stale as soon as the shell exits. An agent that crashes without having given a `--pid` keeps its lock until you release it or it expires.
 
+- **`--branch`, `--detach` and `--from`** always make a worktree. `--branch` names its branch (`agent/<task>` if left out), `--detach` leaves it without one, for reviews and tests, and `--from` sets the commit it starts from. If the task already has a folder or branch that doesn't match, `acquire` fails instead of handing it over.
+- **The main checkout stays clean.** If git doesn't ignore the folder of worktrees yet, `acquire` adds it to `.git/info/exclude`.
 - **Acquiring again** with the same task name and the same `--pid` (or none both times) returns the same folder and renews the lock. After a release, the task gets its old folder back on whatever branch it was left.
 - **`acquire` fails instead of sharing a folder** if the task is already active under another owner, if another active task has the same short name ("Fix Auth" and "fix/auth" are both `fix-auth`), or if `.worktrees/<slug>` is not a worktree of this repo. Stop there; don't carry on in the main folder.
 - **`acquire` also fails if git no longer recognises the task's folder**, for example because its `.git` file is gone. Git commands there would act on another checkout. The files stay as they are, and the error says how to repair the folder.

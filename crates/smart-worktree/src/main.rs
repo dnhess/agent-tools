@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +42,18 @@ enum Commands {
         /// Force creating a worktree even if repo is clean and idle
         #[arg(long)]
         force_worktree: bool,
+
+        /// Make a worktree on this branch instead of agent/<task>
+        #[arg(long, conflicts_with = "detach")]
+        branch: Option<String>,
+
+        /// Make a worktree without a branch, for reviews, tests and comparisons
+        #[arg(long)]
+        detach: bool,
+
+        /// Make a worktree that starts from this commit, branch or tag [default: HEAD]
+        #[arg(long, value_name = "COMMIT")]
+        from: Option<String>,
 
         /// Base directory for worktrees, relative to the main worktree
         #[arg(long, default_value = ".worktrees")]
@@ -128,12 +140,67 @@ struct LockStatus {
     stale: bool,
 }
 
+/// What kind of worktree was asked for. Without any of these, one is made only if needed.
+struct Start {
+    force: bool,
+    branch: Option<String>,
+    detach: bool,
+    from: Option<String>,
+}
+
+impl Start {
+    fn needs_worktree(&self) -> bool {
+        self.force || self.branch.is_some() || self.detach || self.from.is_some()
+    }
+
+    /// Checks the branch name and turns `from` into a commit id.
+    fn resolve(mut self, root: &Path) -> Result<Self, String> {
+        if let Some(name) = &self.branch {
+            self.branch = Some(run_git(root, &["check-ref-format", "--branch", name])?);
+        }
+        // Without a branch there is only the commit to go by, so settle on one.
+        let head = self.detach.then(|| "HEAD".to_string());
+        if let Some(from) = self.from.take().or(head) {
+            let commit = format!("{from}^{{commit}}");
+            let args = ["rev-parse", "--verify", "--quiet", "--end-of-options"];
+            let id = run_git(root, &[&args[..], &[&commit]].concat())
+                .map_err(|_| format!("no commit '{from}' in this repository"))?;
+            self.from = Some(id);
+        }
+        Ok(self)
+    }
+
+    /// Refuses the folder a task already has if it isn't what was asked for.
+    fn check_folder(&self, root: &Path, wt: &WorktreeEntry) -> Result<(), String> {
+        let head = wt.head.as_deref().unwrap_or_default();
+        let contains = |from: &str| run_git(root, &["merge-base", "--is-ancestor", from, head]);
+        let problem = match (&wt.branch, &self.branch, &self.from) {
+            (Some(has), _, _) if self.detach => format!("is on branch '{has}'"),
+            (has, Some(wanted), _) if has.as_ref() != Some(wanted) => {
+                format!("is not on branch '{wanted}'")
+            }
+            (None, _, Some(_)) if !self.detach => "has no branch".to_string(),
+            (None, _, Some(from)) if from != head => format!("is at commit {head}, not {from}"),
+            // The task may have added commits of its own since.
+            (Some(_), _, Some(from)) if contains(from).is_err() => {
+                format!("does not contain commit {from}")
+            }
+            _ => return Ok(()),
+        };
+        Err(format!(
+            "this task already has the folder {}, but it {problem}; choose another name",
+            wt.path.display()
+        ))
+    }
+}
+
 #[derive(Serialize, Debug)]
 struct AcquireResult {
     mode: String,
     reason: String,
     path: String,
     branch: Option<String>,
+    commit: Option<String>,
     lock_file: String,
     reaped_stale_locks: Vec<String>,
 }
@@ -561,7 +628,7 @@ fn main_worktree(root: &Path, worktrees: &[WorktreeEntry]) -> Result<PathBuf, St
 }
 
 /// The linked worktree that belongs to a task: the one at its usual path, or else one on
-/// its branch, which older versions could create elsewhere.
+/// its `agent/` branch, which older versions could create elsewhere.
 fn find_task_worktree<'a>(
     worktrees: &'a [WorktreeEntry],
     path: &Path,
@@ -570,9 +637,14 @@ fn find_task_worktree<'a>(
     let path = canonical(path);
     // The first entry is the main checkout.
     let linked = || worktrees.iter().skip(1);
-    linked()
-        .find(|wt| canonical(&wt.path) == path)
-        .or_else(|| linked().find(|wt| wt.branch.as_deref() == Some(branch) && wt.path.exists()))
+    linked().find(|wt| canonical(&wt.path) == path).or_else(|| {
+        // Next to the usual path are the folders of other tasks, whatever their branch.
+        linked().find(|wt| {
+            wt.branch.as_deref() == Some(branch)
+                && wt.path.exists()
+                && canonical(&wt.path).parent() != path.parent()
+        })
+    })
 }
 
 /// Refuses a folder in which git would work on another checkout than the folder itself, as it
@@ -614,7 +686,8 @@ fn prepare_worktree(
     root: &Path,
     path: &Path,
     existing: Option<&WorktreeEntry>,
-    branch: &str,
+    task_branch: &str,
+    start: &Start,
 ) -> Result<Option<String>, String> {
     let path_arg = path.to_string_lossy();
     if let Some(wt) = existing {
@@ -630,13 +703,21 @@ fn prepare_worktree(
         }
         if path.exists() {
             check_folder(root, path, existing)?;
+            start.check_folder(root, wt)?;
             return Ok(wt.branch.clone());
         }
-        // Git still has a record of the missing folder. -f replaces that one record;
+        // Git still has a record of the missing folder. Remove only that one:
         // `git worktree prune` would also drop those of other tasks.
-        let branch = wt.branch.as_deref().unwrap_or(branch);
-        run_git(root, &["worktree", "add", "-f", &path_arg, branch])?;
-        return Ok(Some(branch.to_string()));
+        if let Some(reason) = work_in_record(root, wt)? {
+            return Err(format!(
+                "the folder {path_arg} is missing, and {reason}; put the folder back, or to \
+                 drop what git still has of it, run: git worktree remove \"{path_arg}\""
+            ));
+        }
+        if wt.branch.is_some() {
+            start.check_folder(root, wt)?;
+        }
+        run_git(root, &["worktree", "remove", &path_arg])?;
     }
     if path.exists() {
         return Err(format!(
@@ -644,13 +725,78 @@ fn prepare_worktree(
         ));
     }
 
+    let from = start.from.as_deref().unwrap_or("HEAD");
+    if start.detach {
+        run_git(root, &["worktree", "add", "--detach", &path_arg, from])?;
+        return Ok(None);
+    }
+    // A folder that was missing comes back on the branch it had, with the task's commits.
+    let had = existing.and_then(|wt| wt.branch.as_deref());
+    let branch = had.or(start.branch.as_deref()).unwrap_or(task_branch);
     let branch_ref = format!("refs/heads/{branch}");
-    if run_git(root, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok() {
+    if let Ok(head) = run_git(root, &["rev-parse", "--verify", "--quiet", &branch_ref]) {
+        if had.is_none() && start.from.as_ref().is_some_and(|from| *from != head) {
+            return Err(format!(
+                "branch '{branch}' already exists and is at commit {head}, not {from}; \
+                 leave out --from to continue on it, or choose another name"
+            ));
+        }
         run_git(root, &["worktree", "add", &path_arg, branch])?;
     } else {
-        run_git(root, &["worktree", "add", "-b", branch, &path_arg])?;
+        run_git(root, &["worktree", "add", "-b", branch, &path_arg, from])?;
     }
     Ok(Some(branch.to_string()))
+}
+
+/// Adds a new worktree to git's local exclude file, unless git ignores it already.
+/// Otherwise the main checkout would look dirty from then on.
+fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
+    let (main_root, path) = (canonical(main_root), canonical(path));
+    let Ok(inside) = path.strip_prefix(&main_root) else {
+        return Ok(());
+    };
+    let names: Vec<_> = inside.iter().map(|name| name.to_string_lossy()).collect();
+    let checked = Command::new("git")
+        .args(["check-ignore", "--quiet", "--", &names.join("/")])
+        .current_dir(&main_root)
+        .output()
+        .map_err(|e| format!("failed to execute git: {e}"))?;
+    // 0 means ignored, 1 not ignored, and anything else that there is no checkout to keep clean.
+    if checked.status.code() != Some(1) {
+        return Ok(());
+    }
+    // `.worktrees` holds nothing else. Another folder may have files of the user's in it.
+    let hidden = match names.first() {
+        Some(first) if first == ".worktrees" => first.to_string(),
+        _ => names.join("/"),
+    };
+    let mut rule = String::from("/");
+    for c in hidden.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            rule.push('\\');
+        }
+        rule.push(c);
+    }
+
+    let file = run_git(&main_root, &["rev-parse", "--git-path", "info/exclude"])?;
+    let file = main_root.join(file);
+    let fail = |e: std::io::Error| format!("failed to change {}: {e}", file.display());
+    fs::create_dir_all(file.parent().unwrap_or(&main_root)).map_err(fail)?;
+    let mut options = File::options();
+    let mut open = options
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&file)
+        .map_err(fail)?;
+    let mut old = Vec::new();
+    open.read_to_end(&mut old).map_err(fail)?;
+    let gap = match old.last() {
+        None | Some(b'\n') => "",
+        Some(_) => "\n",
+    };
+    open.write_all(format!("{gap}{rule}/\n").as_bytes())
+        .map_err(fail)
 }
 
 fn main() -> ExitCode {
@@ -679,13 +825,21 @@ fn main() -> ExitCode {
             task,
             pid,
             force_worktree,
+            branch,
+            detach,
+            from,
             worktree_dir,
             stale_hours,
         } => handle_acquire(
             &root,
             &task,
             pid,
-            force_worktree,
+            Start {
+                force: force_worktree,
+                branch,
+                detach,
+                from,
+            },
             &worktree_dir,
             stale_hours,
             cli.json,
@@ -746,12 +900,13 @@ fn handle_acquire(
     root: &Path,
     task: &str,
     pid: Option<u32>,
-    force_worktree: bool,
+    start: Start,
     worktree_dir: &str,
     stale_hours: u64,
     as_json: bool,
 ) -> Result<(), String> {
     let slug = sanitize_slug(task);
+    let start = start.resolve(root)?;
     let ldir = locks_dir(root)?;
     let _guard = guard_locks(&ldir)?;
     let (reaped_stale_locks, active) = reap_stale_locks(&ldir, stale_hours, false)?;
@@ -765,7 +920,7 @@ fn handle_acquire(
     // A task that already holds a folder keeps it, unless the folder is gone.
     let held = own.as_ref().and_then(|lock| {
         let path = canonical(&lock.path);
-        let usable = lock.mode == "worktree" || !force_worktree;
+        let usable = lock.mode == "worktree" || !start.needs_worktree();
         let wt = worktrees.iter().find(|wt| canonical(&wt.path) == path);
         (usable && path.exists()).then_some((lock, wt))
     });
@@ -773,13 +928,19 @@ fn handle_acquire(
     let porcelain = run_git(root, &["status", "--porcelain"])?;
     let is_dirty = !porcelain.is_empty();
 
+    let task_branch = format!("agent/{slug}");
+    let default_path = main_root.join(worktree_dir).join(&slug);
+    let existing = find_task_worktree(&worktrees, &default_path, &task_branch);
+
     let (use_worktree, reason) = if let Some((lock, _)) = held {
         (
             lock.mode == "worktree",
             "task already holds this folder".to_string(),
         )
-    } else if force_worktree {
-        (true, "force_worktree flag requested".to_string())
+    } else if start.needs_worktree() {
+        (true, "a worktree was asked for".to_string())
+    } else if existing.is_some_and(|wt| wt.path.exists()) {
+        (true, "this task already has a worktree".to_string())
     } else if !others.is_empty() {
         (
             true,
@@ -795,9 +956,6 @@ fn handle_acquire(
     };
 
     let mode = if use_worktree { "worktree" } else { "in-place" };
-    let task_branch = format!("agent/{slug}");
-    let default_path = main_root.join(worktree_dir).join(&slug);
-    let existing = find_task_worktree(&worktrees, &default_path, &task_branch);
     let target_path = match held {
         Some((lock, _)) => PathBuf::from(&lock.path),
         None if use_worktree => existing.map_or(default_path, |wt| wt.path.clone()),
@@ -813,12 +971,20 @@ fn handle_acquire(
     }
     if let Some((_, wt)) = held {
         check_folder(root, &target_path, wt)?;
+        if let Some(wt) = wt {
+            start.check_folder(root, wt)?;
+        }
     }
     let branch = match held {
         _ if !use_worktree => None,
         Some((_, wt)) => wt.and_then(|wt| wt.branch.clone()),
-        None => prepare_worktree(root, &target_path, existing, &task_branch)?,
+        None => prepare_worktree(root, &target_path, existing, &task_branch, &start)?,
     };
+    if use_worktree {
+        if let Err(e) = exclude_worktree(&main_root, &target_path) {
+            eprintln!("Warning: git status will list the worktree as a new file: {e}");
+        }
+    }
 
     let lock_path = ldir.join(format!("{slug}.json"));
     write_lock(
@@ -838,6 +1004,7 @@ fn handle_acquire(
         reason,
         path: target_path.to_string_lossy().to_string(),
         branch,
+        commit: run_git(&target_path, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok(),
         lock_file: lock_path.to_string_lossy().to_string(),
         reaped_stale_locks,
     };
@@ -856,6 +1023,9 @@ fn handle_acquire(
         println!("Path:   {}", result.path);
         if let Some(b) = result.branch {
             println!("Branch: {b}");
+        }
+        if let Some(c) = result.commit {
+            println!("Commit: {c}");
         }
     }
     Ok(())
