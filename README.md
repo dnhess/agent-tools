@@ -46,7 +46,7 @@ agent-mem handoff --summary "Finished API refactor; next step is running integra
 ```
 
 ### 4. `agent-doctor`
-2-second health check across installed CLIs (including `grok` and `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift and upstream staleness, `~/.config/agent-rules/` + repo `docs/agents/project-goals.md`, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
+Health check across installed CLIs (including `grok` and `rtk`), whether all agent-tools are from the same release, Tailscale status, Graphiti `/health`, `chezmoi` drift and upstream staleness, `~/.config/agent-rules/` + repo `docs/agents/project-goals.md`, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks. It runs everything side by side, and leaves out locks and worktrees that are in use:
 
 ```sh
 agent-doctor

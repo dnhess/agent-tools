@@ -4,13 +4,14 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
 use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "agent-doctor",
     version,
-    about = "2-second health check across multi-agent CLIs, Tailscale, Graphiti MCP, chezmoi, GitHub auth, and git worktrees"
+    about = "Health check across multi-agent CLIs, Tailscale, Graphiti MCP, chezmoi, GitHub auth, and git worktrees"
 )]
 struct Cli {
     /// Repository directory to inspect for git/GitHub identity & worktrees (defaults to cwd)
@@ -97,6 +98,35 @@ fn parse_github_owner(remote_url: &str) -> Option<String> {
     None
 }
 
+/// Runs a check on every item at the same time, and lists what they found in order.
+fn side_by_side<T: Sync>(
+    items: &[T],
+    check: impl Fn(&T, &mut Vec<CheckItem>) + Sync,
+) -> Vec<CheckItem> {
+    let check = &check;
+    thread::scope(|scope| {
+        let start = |item| {
+            scope.spawn(move || {
+                let mut found = Vec::new();
+                check(item, &mut found);
+                found
+            })
+        };
+        let running: Vec<_> = items.iter().map(start).collect();
+        let finish = |check: thread::ScopedJoinHandle<_>| check.join().unwrap();
+        running.into_iter().flat_map(finish).collect()
+    })
+}
+
+/// The tools of this workspace, which are released together.
+const OUR_TOOLS: [&str; 5] = [
+    "smart-worktree",
+    "acp-router",
+    "agent-mem",
+    "agent-overnight",
+    "agent-hook",
+];
+
 fn check_tools(checks: &mut Vec<CheckItem>) {
     let tools: &[(&str, &[&str], bool)] = &[
         ("chezmoi", &["chezmoi"], true),
@@ -111,24 +141,35 @@ fn check_tools(checks: &mut Vec<CheckItem>) {
         ("acp-router", &["acp-router"], true),
         ("agent-mem", &["agent-mem"], false),
         ("agent-overnight", &["agent-overnight"], false),
+        ("agent-hook", &["agent-hook"], false),
         ("tailscale", &["tailscale"], false),
         ("gh", &["gh"], false),
     ];
 
-    for (label, variants, required) in tools {
-        match run_cmd_variants(variants, &["--version"]) {
-            Some((true, out)) => checks.push(CheckItem {
-                name: format!("tool:{label}"),
-                status: "OK".into(),
-                detail: first_line(&out),
-            }),
-            _ => checks.push(CheckItem {
-                name: format!("tool:{label}"),
-                status: if *required { "FAIL" } else { "WARN" }.into(),
-                detail: "not found on PATH".into(),
-            }),
-        }
-    }
+    let mine = env!("CARGO_PKG_VERSION");
+    checks.extend(side_by_side(tools, |(label, variants, required), found| {
+        let (status, detail) = match run_cmd_variants(variants, &["--version"]) {
+            Some((true, out)) => {
+                let version = first_line(&out);
+                if OUR_TOOLS.contains(label) && version != format!("{label} {mine}") {
+                    let hint = "reinstall agent-tools";
+                    let detail = format!("{version}, but agent-doctor is {mine} — {hint}");
+                    ("WARN", detail)
+                } else {
+                    ("OK", version)
+                }
+            }
+            _ => {
+                let status = if *required { "FAIL" } else { "WARN" };
+                (status, "not found on PATH".to_string())
+            }
+        };
+        found.push(CheckItem {
+            name: format!("tool:{label}"),
+            status: status.into(),
+            detail,
+        });
+    }));
 }
 
 fn check_tailscale(checks: &mut Vec<CheckItem>) {
@@ -390,6 +431,18 @@ fn main_worktree(root: &Path) -> PathBuf {
     git_output(first, &["rev-parse", "--show-toplevel"]).map_or(first.into(), PathBuf::from)
 }
 
+/// The folders of the locks that are still held, or `None` if `smart-worktree` can't say.
+fn held_folders(root: &Path) -> Option<Vec<PathBuf>> {
+    let root = root.to_str()?;
+    let (_, status) = run_cmd("smart-worktree", &["--repo", root, "status", "--json"])?;
+    let status: Value = serde_json::from_str(&status).ok()?;
+    let locks = status["active_locks"].as_array()?.iter();
+    let held = locks.filter(|lock| lock["stale"] == false);
+    held.map(|lock| Some(PathBuf::from(lock["path"].as_str()?)))
+        .collect()
+}
+
+/// Warns about locks and worktrees that are left over. Those of a task in progress are not.
 fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
     let lock_dir = git_common_dir(root).join("agent-locks");
     let mut lock_count = 0usize;
@@ -399,10 +452,20 @@ fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
             .count();
     }
+    let mut held = Vec::new();
+    if lock_count > 0 {
+        held = held_folders(root).unwrap_or_default();
+        lock_count = lock_count.saturating_sub(held.len());
+    }
+    let is_held = |dir: &Path| {
+        let dir = dir.canonicalize().ok();
+        dir.is_some() && held.iter().any(|path| path.canonicalize().ok() == dir)
+    };
     let wt_dir = main_worktree(root).join(".worktrees");
     let mut wt_count = 0usize;
     if let Ok(entries) = fs::read_dir(&wt_dir) {
-        wt_count = entries.flatten().filter(|e| e.path().is_dir()).count();
+        let dirs = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir());
+        wt_count = dirs.filter(|dir| !is_held(dir)).count();
     }
     if lock_count > 0 || wt_count > 0 {
         let name = root.file_name().and_then(|s| s.to_str()).unwrap_or("repo");
@@ -421,18 +484,22 @@ fn scan_workspace(scan_dir: &Path, checks: &mut Vec<CheckItem>) {
     let Ok(entries) = fs::read_dir(scan_dir) else {
         return;
     };
-    let mut scanned = 0usize;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() && p.join(".git").exists() {
-            scanned += 1;
-            inspect_repo_locks(&p, checks);
-        }
+    let dirs = entries.flatten().map(|entry| entry.path());
+    let repos: Vec<PathBuf> = dirs.filter(|p| p.join(".git").exists()).collect();
+    // Each one starts a few programs, so don't start them all at once.
+    for some in repos.chunks(8) {
+        checks.extend(side_by_side(some, |repo, found| {
+            inspect_repo_locks(repo, found)
+        }));
     }
     checks.push(CheckItem {
         name: "workspace:scan".into(),
         status: "OK".into(),
-        detail: format!("scanned {scanned} git repo(s) under {}", scan_dir.display()),
+        detail: format!(
+            "scanned {} git repo(s) under {}",
+            repos.len(),
+            scan_dir.display()
+        ),
     });
 }
 
@@ -493,16 +560,21 @@ fn main() -> ExitCode {
         .repo
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-    let mut checks = Vec::new();
-    check_tools(&mut checks);
-    check_tailscale(&mut checks);
-    check_graphiti(&mut checks);
-    check_chezmoi(&mut checks);
-    check_github_and_repo(&repo_dir, &mut checks);
-    check_agent_rules(&repo_dir, &mut checks);
-    if let Some(ref sd) = cli.scan_dir {
-        scan_workspace(sd, &mut checks);
-    }
+    type Check<'a> = &'a (dyn Fn(&mut Vec<CheckItem>) + Sync);
+    let all: [Check; 7] = [
+        &check_tools,
+        &check_tailscale,
+        &check_graphiti,
+        &check_chezmoi,
+        &|found| check_github_and_repo(&repo_dir, found),
+        &|found| check_agent_rules(&repo_dir, found),
+        &|found| {
+            if let Some(dir) = &cli.scan_dir {
+                scan_workspace(dir, found);
+            }
+        },
+    ];
+    let checks = side_by_side(&all, |check, found| check(found));
 
     let ok = !checks.iter().any(|c| c.status == "FAIL");
     let report = DoctorReport { ok, checks };
