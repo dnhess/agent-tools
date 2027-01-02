@@ -161,6 +161,12 @@ fn everyone_who_took_part_is_recorded() {
     claim(&[claude], &["other", "c"]);
     let other = json!({"id": "other", "agent": null});
     assert_eq!(sessions(), json!([x, c, other]));
+    // A later one does, and the one after that doesn't again.
+    let other = json!({"id": "other", "agent": "codex"});
+    for variables in [&[("CODEX_THREAD_ID", "other")][..], &[]] {
+        claim(variables, &["other", "c"]);
+        assert_eq!(sessions(), json!([x, c, other]));
+    }
     records.run(&["release", "--session", "c"]);
     assert_eq!(sessions(), json!([x, c, other]));
 
@@ -177,7 +183,8 @@ fn a_task_that_moves_gets_another_record() {
     records.run(&["acquire", "--task", "fix"]);
     let first = records.files().remove(0);
     fs::write(records.repo.dir.join("a.txt"), "a").unwrap();
-    records.run(&["acquire", "--task", "fix", "--force-worktree"]);
+    // Run by hand this time, so the lock stays with the session that has the task.
+    records.run_as(&[], &["acquire", "--task", "fix", "--force-worktree"]);
 
     let read = |file: &Path| -> Value {
         serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
@@ -186,7 +193,25 @@ fn a_task_that_moves_gets_another_record() {
     let second = records.files().into_iter().find(|file| *file != first);
     let second = read(&second.unwrap());
     assert_eq!(second["start"]["branch"], "agent/fix");
+    assert_eq!(second["sessions"][0]["id"], "me");
     assert_eq!(second["end"], Value::Null);
+}
+
+#[test]
+fn a_record_that_ended_is_left_alone() {
+    let records = Records::new();
+    records.run(&["acquire", "--task", "fix"]);
+    let before = || fs::read_to_string(&records.files()[0]).unwrap();
+    fs::write(records.repo.dir.join("a.txt"), "a").unwrap();
+    // The new folder can't be recorded, because a file is in the way.
+    let blocked = records.repo.dir.join("a.txt");
+    let blocked = [("AGENT_RUNS_DIR", blocked.to_str().unwrap())];
+    let out = records.run_as(&blocked, &["acquire", "--task", "fix", "--force-worktree"]);
+    assert!(stderr(&out).contains("not recorded"), "{out:?}");
+    let ended = before();
+    assert!(ended.contains("\"uncommitted\": true"), "{ended}");
+    records.run(&["release", "--task", "fix"]);
+    assert_eq!(before(), ended);
 }
 
 #[test]

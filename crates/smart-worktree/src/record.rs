@@ -56,6 +56,8 @@ fn state(checkout: &str) -> Value {
 /// Starts the record of a lock that is about to be written, and notes its file in the lock.
 /// `sessions` are those that do the work.
 pub fn start(lock: &mut AgentLock, lock_dir: &Path, sessions: &[String]) {
+    // A task that moved still has the record of its last folder.
+    lock.record = None;
     // The locks are in the repository's `.git` folder.
     let git_dir = lock_dir.parent().unwrap_or(lock_dir);
     let repo = if git_dir.ends_with(".git") {
@@ -97,15 +99,16 @@ pub fn start(lock: &mut AgentLock, lock_dir: &Path, sessions: &[String]) {
 
 /// Creates a file that wasn't there. Two repositories can have the same name.
 fn create(folder: &Path, name: &str) -> std::io::Result<(PathBuf, File)> {
-    let mut path = folder.join(format!("{name}.json"));
-    for n in 2.. {
+    let others = (2..100).map(|n| format!("{name}-{n}"));
+    let mut refused = ErrorKind::AlreadyExists.into();
+    for name in std::iter::once(name.to_string()).chain(others) {
+        let path = folder.join(format!("{name}.json"));
         match File::create_new(&path) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            created => return created.map(|file| (path, file)),
+            Ok(file) => return Ok((path, file)),
+            Err(e) => refused = e,
         }
-        path = folder.join(format!("{name}-{n}.json"));
     }
-    unreachable!("there is always another number")
+    Err(refused)
 }
 
 /// A session and its agent, which is known if this command runs in that agent's shell.
@@ -116,17 +119,21 @@ fn described(session: &String) -> Value {
     json!({"id": session, "agent": agent.map(|(agent, _)| agent)})
 }
 
-/// Adds sessions that work under a lock which others took.
+/// Adds sessions that work under a lock which others took, and agents that weren't known yet.
 pub fn join(lock: &AgentLock, sessions: &[String]) {
     change(lock, |record| {
         let Some(known) = record["sessions"].as_array_mut() else {
             return false;
         };
-        let is_new = |session: &&String| known.iter().all(|other| other["id"] != ***session);
-        let new: Vec<Value> = sessions.iter().filter(is_new).map(described).collect();
-        let is_changed = !new.is_empty();
-        known.extend(new);
-        is_changed
+        let before = known.clone();
+        for session in sessions.iter().map(described) {
+            match known.iter_mut().find(|other| other["id"] == session["id"]) {
+                Some(same) if same["agent"].is_null() => *same = session,
+                Some(_) => {}
+                None => known.push(session),
+            }
+        }
+        *known != before
     });
 }
 

@@ -1289,7 +1289,6 @@ fn handle_acquire(
     if let Some(moved) = own.as_ref().filter(|_| is_new) {
         record::end(moved, false);
     }
-    let workers = sessions.clone();
     let mut lock = AgentLock {
         task: slug,
         name: Some(task.to_string()),
@@ -1304,6 +1303,7 @@ fn handle_acquire(
         },
         claimed: false,
     };
+    let workers = lock.sessions.clone();
     if is_new {
         record::start(&mut lock, &ldir, &workers);
     } else {
