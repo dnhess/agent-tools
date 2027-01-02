@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acp-router"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -25,7 +25,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "agent-doctor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde",
@@ -35,14 +35,14 @@ dependencies = [
 
 [[package]]
 name = "agent-hook"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "agent-mem"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agent-overnight"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -635,7 +635,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "smart-worktree"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "fs4",
