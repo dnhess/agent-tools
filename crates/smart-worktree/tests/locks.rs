@@ -1751,6 +1751,18 @@ fn excluding_a_worktree_keeps_the_rules_that_were_there() {
 }
 
 #[test]
+fn a_missing_exclude_file_is_created() {
+    let repo = TestRepo::new();
+    let info = repo.dir.join(".git").join("info");
+    fs::remove_dir_all(&info).ok();
+    let out = repo.run(&["acquire", "--task", "one", "--force-worktree"]);
+    assert!(out.status.success());
+    assert_eq!(stderr(&out), "");
+    let text = fs::read_to_string(info.join("exclude")).unwrap();
+    assert_eq!(text, "/.worktrees/\n");
+}
+
+#[test]
 fn a_worktree_in_a_folder_of_the_users_hides_only_itself() {
     let repo = TestRepo::new();
     write(repo.dir.join("src").join("new.rs"), "work");
@@ -1781,4 +1793,32 @@ fn a_worktree_outside_the_checkout_needs_no_rule() {
     let exclude = repo.dir.join(".git").join("info").join("exclude");
     let text = fs::read_to_string(exclude).unwrap_or_default();
     assert!(!text.contains("worktrees"), "{text}");
+}
+
+#[test]
+fn a_released_task_gets_its_folder_back_even_if_the_main_checkout_is_clean() {
+    let repo = TestRepo::new();
+    let first = repo.json(&["acquire", "--task", "one", "--force-worktree"]);
+    write(folder(&first).join("draft"), "work");
+    repo.json(&["release", "--task", "one"]);
+
+    let again = repo.acquire("one");
+    assert_eq!(again["reason"], "this task already has a worktree");
+    assert_eq!(folder(&again), folder(&first));
+    // Once the folder is gone, there is nothing to come back to.
+    repo.json(&["release", "--task", "one"]);
+    fs::remove_dir_all(folder(&first)).unwrap();
+    assert_eq!(repo.acquire("one")["mode"], "in-place");
+}
+
+#[test]
+fn a_task_never_gets_the_folder_of_another_by_the_name_of_its_branch() {
+    let repo = TestRepo::new();
+    let first = repo.json(&["acquire", "--task", "first", "--branch", "agent/second"]);
+    write(folder(&first).join("draft"), "work");
+    repo.json(&["release", "--task", "first"]);
+
+    let error = repo.error(&["acquire", "--task", "second", "--force-worktree"]);
+    assert!(error.contains("agent/second"), "{error}");
+    assert_eq!(repo.acquire("second")["mode"], "in-place");
 }

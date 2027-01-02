@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -637,9 +637,14 @@ fn find_task_worktree<'a>(
     let path = canonical(path);
     // The first entry is the main checkout.
     let linked = || worktrees.iter().skip(1);
-    linked()
-        .find(|wt| canonical(&wt.path) == path)
-        .or_else(|| linked().find(|wt| wt.branch.as_deref() == Some(branch) && wt.path.exists()))
+    linked().find(|wt| canonical(&wt.path) == path).or_else(|| {
+        // Next to the usual path are the folders of other tasks, whatever their branch.
+        linked().find(|wt| {
+            wt.branch.as_deref() == Some(branch)
+                && wt.path.exists()
+                && canonical(&wt.path).parent() != path.parent()
+        })
+    })
 }
 
 /// Refuses a folder in which git would work on another checkout than the folder itself, as it
@@ -776,21 +781,21 @@ fn exclude_worktree(main_root: &Path, path: &Path) -> Result<(), String> {
     let file = run_git(&main_root, &["rev-parse", "--git-path", "info/exclude"])?;
     let file = main_root.join(file);
     let fail = |e: std::io::Error| format!("failed to change {}: {e}", file.display());
-    let old = match fs::read(&file) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        old => old.map_err(fail)?,
-    };
-    let gap = if old.is_empty() || old.ends_with(b"\n") {
-        ""
-    } else {
-        "\n"
-    };
     fs::create_dir_all(file.parent().unwrap_or(&main_root)).map_err(fail)?;
-    File::options()
+    let mut options = File::options();
+    let mut open = options
         .create(true)
+        .read(true)
         .append(true)
         .open(&file)
-        .and_then(|mut file| file.write_all(format!("{gap}{rule}/\n").as_bytes()))
+        .map_err(fail)?;
+    let mut old = Vec::new();
+    open.read_to_end(&mut old).map_err(fail)?;
+    let gap = match old.last() {
+        None | Some(b'\n') => "",
+        Some(_) => "\n",
+    };
+    open.write_all(format!("{gap}{rule}/\n").as_bytes())
         .map_err(fail)
 }
 
@@ -923,6 +928,10 @@ fn handle_acquire(
     let porcelain = run_git(root, &["status", "--porcelain"])?;
     let is_dirty = !porcelain.is_empty();
 
+    let task_branch = format!("agent/{slug}");
+    let default_path = main_root.join(worktree_dir).join(&slug);
+    let existing = find_task_worktree(&worktrees, &default_path, &task_branch);
+
     let (use_worktree, reason) = if let Some((lock, _)) = held {
         (
             lock.mode == "worktree",
@@ -930,6 +939,8 @@ fn handle_acquire(
         )
     } else if start.needs_worktree() {
         (true, "a worktree was asked for".to_string())
+    } else if existing.is_some_and(|wt| wt.path.exists()) {
+        (true, "this task already has a worktree".to_string())
     } else if !others.is_empty() {
         (
             true,
@@ -945,9 +956,6 @@ fn handle_acquire(
     };
 
     let mode = if use_worktree { "worktree" } else { "in-place" };
-    let task_branch = format!("agent/{slug}");
-    let default_path = main_root.join(worktree_dir).join(&slug);
-    let existing = find_task_worktree(&worktrees, &default_path, &task_branch);
     let target_path = match held {
         Some((lock, _)) => PathBuf::from(&lock.path),
         None if use_worktree => existing.map_or(default_path, |wt| wt.path.clone()),
