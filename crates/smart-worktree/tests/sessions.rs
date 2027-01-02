@@ -173,6 +173,17 @@ fn a_claim_ends_with_its_process() {
 }
 
 #[test]
+fn an_agent_that_outlives_its_session_keeps_the_claim() {
+    let repo = TestRepo::new();
+    assert!(claims_as(&repo, &["outer"], Some(dead_pid())));
+    let running = Some(std::process::id());
+    assert!(claims_as(&repo, &["inner", "outer"], running));
+    assert!(!claims(&repo, "stranger", &repo.dir));
+    // The session may be resumed.
+    assert!(claims(&repo, "outer", &repo.dir));
+}
+
+#[test]
 fn an_edit_that_names_no_process_keeps_the_one_that_runs() {
     let repo = TestRepo::new();
     let pid = || repo.read_lock("session-first")["pid"].as_u64();
@@ -325,6 +336,35 @@ fn releasing_a_task_keeps_claims_on_other_folders() {
 }
 
 #[test]
+fn an_edit_renews_the_lock_of_a_task() {
+    let repo = TestRepo::new();
+    let day = 24 * 60;
+    acquire_in(&repo, "CODEX_THREAD_ID", "first", "task");
+    // No other session has needed the folder since the lock expired.
+    set_age(&repo, "task", day + 1);
+    let old = repo.read_lock("task");
+    assert!(claims_as(&repo, &["first"], Some(std::process::id())));
+    let mut renewed = repo.read_lock("task");
+    assert!(now() - renewed["created_at_unix"].as_u64().unwrap() < 60);
+    // Nothing else changes. The task's lock doesn't end with the session's process.
+    renewed["created_at_unix"] = old["created_at_unix"].clone();
+    assert_eq!(renewed, old);
+
+    let mut lock = old;
+    lock["pid"] = std::process::id().into();
+    repo.write_lock("task", &lock);
+    set_age(&repo, "task", day - 1);
+    assert!(claims(&repo, "first", &repo.dir));
+    assert!(now() - repo.read_lock("task")["created_at_unix"].as_u64().unwrap() < 60);
+
+    // The process that the lock was taken for has ended, but the session is still editing.
+    lock["pid"] = dead_pid().into();
+    repo.write_lock("task", &lock);
+    assert!(claims(&repo, "first", &repo.dir));
+    assert!(!claims(&repo, "second", &repo.dir));
+}
+
+#[test]
 fn a_task_cannot_take_the_name_of_a_claim() {
     let repo = TestRepo::new();
     assert!(claims(&repo, "first", &repo.dir));
@@ -347,6 +387,32 @@ fn a_session_can_claim_several_checkouts() {
     assert_eq!(locks(&repo), ["session-first", "session-first-2"]);
     assert!(!claims(&repo, "second", &repo.dir));
     assert!(!claims(&repo, "second", &other));
+}
+
+#[test]
+fn several_checkouts_are_claimed_together_or_not_at_all() {
+    let (repo, elsewhere) = (TestRepo::new(), TestRepo::new());
+    let other = repo.dir.join("other");
+    repo.git(&["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    let files = [&repo.dir, &elsewhere.dir, &other].map(|dir| dir.join("a.txt"));
+    let claims_all = |session: &str| {
+        let mut args = vec!["claim", "--session", session];
+        args.extend(files.iter().flat_map(|f| ["--path", f.to_str().unwrap()]));
+        repo.run(&args).status.code()
+    };
+    for taken in [&other, &elsewhere.dir] {
+        assert!(claims(&repo, "first", taken));
+        assert_eq!(claims_all("second"), Some(REFUSED));
+        assert_eq!(locks(&repo).len() + locks(&elsewhere).len(), 1);
+        for repo in [&repo, &elsewhere] {
+            repo.json(&["release", "--session", "first"]);
+        }
+    }
+    for _ in 0..2 {
+        assert_eq!(claims_all("second"), Some(0));
+        assert_eq!(locks(&repo), ["session-second", "session-second-2"]);
+        assert_eq!(locks(&elsewhere), ["session-second"]);
+    }
 }
 
 #[test]
