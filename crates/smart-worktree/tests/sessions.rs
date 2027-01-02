@@ -288,6 +288,16 @@ fn a_task_belongs_to_the_session_that_acquired_it() {
 }
 
 #[test]
+fn a_task_without_a_session_goes_to_the_first_that_acquires_it() {
+    let repo = TestRepo::new();
+    repo.acquire("fix");
+    acquire_in(&repo, "CODEX_THREAD_ID", "first", "fix");
+    let out = try_acquire_in(&repo, "CODEX_THREAD_ID", "second", "fix");
+    assert!(stderr(&out).contains("belongs to another agent session"));
+    assert!(!claims(&repo, "second", &repo.dir));
+}
+
+#[test]
 fn the_first_session_to_edit_under_a_lock_without_one_keeps_others_out() {
     let repo = TestRepo::new();
     let variable = "CODEX_THREAD_ID";
