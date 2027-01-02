@@ -453,13 +453,15 @@ fn inspect_repo_locks(root: &Path, checks: &mut Vec<CheckItem>) {
             .count();
     }
     let mut held = Vec::new();
-    if lock_count > 0 {
+    if lock_count != 0 {
         held = held_folders(root).unwrap_or_default();
         lock_count = lock_count.saturating_sub(held.len());
     }
+    let held: Vec<_> = held.iter().flat_map(|path| path.canonicalize()).collect();
+    // With `--worktree-dir`, a folder here can hold the worktrees of several tasks.
     let is_held = |dir: &Path| {
-        let dir = dir.canonicalize().ok();
-        dir.is_some() && held.iter().any(|path| path.canonicalize().ok() == dir)
+        let dir = dir.canonicalize();
+        dir.is_ok_and(|dir| held.iter().any(|path| path.starts_with(&dir)))
     };
     let wt_dir = main_worktree(root).join(".worktrees");
     let mut wt_count = 0usize;

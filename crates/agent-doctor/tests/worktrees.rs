@@ -20,7 +20,13 @@ fn warnings(repo: &TestRepo, args: &[&str], dir: &Path, programs: &[&Path]) -> V
     path_dirs.extend(programs.iter().map(|p| p.parent().unwrap().to_path_buf()));
     let home = repo.dir.with_extension("home");
     std::fs::create_dir_all(&home).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_agent-doctor"))
+    // Windows also looks for programs next to this one, where cargo may have put them.
+    let mut doctor = PathBuf::from(env!("CARGO_BIN_EXE_agent-doctor"));
+    if cfg!(windows) {
+        doctor = home.join("agent-doctor.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_agent-doctor"), &doctor).unwrap();
+    }
+    let out = Command::new(doctor)
         .args(["--json"])
         .args(args)
         .arg(dir)
@@ -58,6 +64,9 @@ fn work_in_progress_is_not_left_over() {
     repo.acquire("one");
     repo.acquire("two");
     let check = || warnings(&repo, &["--repo"], &repo.dir, &[smart_worktree()]);
+    assert_eq!(check(), [""; 0]);
+    let team = ["--force-worktree", "--worktree-dir", ".worktrees/team"];
+    repo.json(&[&["acquire", "--task", "three"], &team[..]].concat());
     assert_eq!(check(), [""; 0]);
 
     // Nobody came back for the second task.
