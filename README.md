@@ -33,14 +33,36 @@ smart-worktree prune
 
 Upgrade all the binaries together. `acp-router` and `agent-overnight` now stop with an error if `smart-worktree` is missing or too old to understand them.
 
-### 2. `acp-router`
+### 2. `agent-hook`
+Makes coding agents use `smart-worktree`, by checking what they are about to do:
+
+- The first file an agent edits claims that checkout for its session. Another session that tries to edit there is refused, and told how to get a folder of its own.
+- `git worktree add` is refused, with the `smart-worktree acquire` command to use instead. In a throwaway test repository, `AGENT_HOOK=off git worktree add ...` still works.
+
+It needs `smart-worktree` on the `PATH`. For Claude Code, add this to `hooks` in `~/.claude/settings.json`:
+
+```json
+"PreToolUse": [
+  { "matcher": "Bash|PowerShell|Edit|Write|NotebookEdit",
+    "hooks": [{ "type": "command", "command": "agent-hook", "timeout": 10 }] }
+],
+"SessionEnd": [
+  { "hooks": [{ "type": "command", "command": "agent-hook" }] }
+]
+```
+
+Grok reads that file too, in folders you've trusted. For Codex, put the same two entries under `hooks` in `~/.codex/hooks.json`, with the matcher `Bash|apply_patch`, and approve them with `/hooks`.
+
+This is a guardrail, not a lock. A command inside a script isn't seen, and neither are files changed from the shell. If the hook itself fails, the agent carries on and the error is shown. Set `AGENT_HOOK=off` to turn it off.
+
+### 3. `acp-router`
 Lightweight **Agent Client Protocol (ACP)** JSON-RPC 2.0 stdio proxy/router with optional `smart-worktree` dispatch (the agent runs in the chosen folder, and sessions inside your checkout move to the same subfolder there) and automatic Graphiti MCP injection into `session/new`.
 
 ```sh
 acp-router --agent opencode --mcp-url http://127.0.0.1:8000/mcp/ --auto-worktree --task refactor-api
 ```
 
-### 3. `agent-mem`
+### 4. `agent-mem`
 CLI for inspecting, searching, and recording cross-agent/cross-machine handoffs in Graphiti MCP (auto-reads `graphiti_url` from `~/.config/chezmoi/chezmoi.toml` or `GRAPHITI_URL`, and defaults `--group` to the current git repo name):
 
 ```sh
@@ -50,7 +72,7 @@ agent-mem search "why did we choose FalkorDB"
 agent-mem handoff --summary "Finished API refactor; next step is running integration tests on agent-vm"
 ```
 
-### 4. `agent-doctor`
+### 5. `agent-doctor`
 2-second health check across installed CLIs (including `rtk`), Tailscale status, Graphiti `/health`, `chezmoi` drift, active `gh` account vs. repo remote owner, and leftover `.worktrees/` or agent locks:
 
 ```sh
@@ -58,7 +80,7 @@ agent-doctor
 agent-doctor --scan-dir C:\dev --json
 ```
 
-### 5. `agent-overnight`
+### 6. `agent-overnight`
 Unattended run wrapper that acquires an opt-in `smart-worktree`, executes `claude`, `opencode`, `codex`, or `gemini` headlessly (locally or detached inside `tmux` on a remote host like `dnhess@agent-vm`), writes a structured Markdown morning report, and optionally records a milestone in Graphiti:
 
 ```sh
